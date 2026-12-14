@@ -44,9 +44,11 @@ Run AI coding agents (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Op
 - A named Podman volume (`botille-nix`) is mounted at `/var/nix-store`
 - On first run, the entrypoint copies the image's `/nix` to the volume (`cp --reflink=auto` for instant clones on CoW filesystems), then bind-mounts the volume copy over `/nix`
 - A volume lock serializes initialization and image updates.  A shared Nix GC lock excludes garbage collection until registrations and roots are complete.  Missing paths are copied through temporary directories and renamed into place only after copying finishes.  Image registrations are added to the existing database; user registrations are preserved.
-- The entrypoint registers the actual customized user database, packages, home-manager activation, and startup scripts.  It retains one GC root per image version, protecting containers that still use older images.  Operators can remove unused image roots before garbage collection; roots are not removed automatically.
+- The entrypoint registers the customized user database, packages, home-manager activation and startup scripts.  Each version gets a GC root so older containers can keep running during an update.
+- On image changes, below the free-space threshold or with `--gc`, the launcher starts a maintenance container with the home and named store volumes, without a project mount or network.  While holding the startup lock, the collector asks the launcher to verify its actual volume and check every container that references it.  Only a sole user may release stale image roots and run Nix GC.  Automatic collection retries after a busy launch.  When space is low, the last working image can collect before the next import.
+- The host keeps image IDs, tags and deferred collection state under `$XDG_STATE_HOME/botille` (default `~/.local/state/botille`), keyed by Podman storage, connection, repository and store volume.  A host lock serializes maintenance.  Once the image starts, the launcher keeps it and the preceding version, checks older tags against the recorded IDs and skips images referenced by any container.  Reverting to an older image restores its missing Nix paths from that image.
 - Before starting the command or devshell, the entrypoint clears inherited and ambient `CAP_SYS_ADMIN`.  This capability is needed for the startup bind mount, but conflicts with Codex's Bubblewrap sandbox.  Other explicitly configured capabilities are preserved.
-- Subsequent runs reuse the volume — `nix-env`, `nix shell`, etc. persist installed packages
+- Installed profiles persist.  Nix may collect unrooted development dependencies.
 
 ### 4. Home Directory Persistence
 - A named Podman volume (`botille-home`) mounted at `/home/user`
@@ -55,6 +57,7 @@ Run AI coding agents (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Op
 - The entrypoint uses `BOTILLE_WORKDIR` for direnv and Claude onboarding defaults.  Direct image runs fall back to `/work`.
 - Claude config dir at `/home/user/.claude` (set via `CLAUDE_CONFIG_DIR` env var)
 - XDG directories (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`) all under `/home/user`
+- Before the image entrypoint drops mount privileges, the launcher bind-mounts private directories from the container's writable layer at `~/.cache`, `~/tmp` and `~/.codex/tmp`.  This keeps large temporary builds on disk and covers Python and npm caches.  `/tmp` and `/var/tmp` already belong to one container.  Explicit mounts take precedence.  The rest of the home remains shared.
 - First run: user authenticates inside the container
 - Subsequent runs: credentials, shell history, and tool configs already present in the volume
 - Volume lives in user's rootless Podman storage (`~/.local/share/containers/`)
@@ -137,6 +140,10 @@ Differences from Linux, all confined to `flake.nix` (host/container package set 
 
 A Mac cannot build Linux derivations, so the image must be substituted from the binary cache (CI builds `aarch64-linux` on an arm runner) or built inside the podman machine with `scripts/mac-build-image.sh`.
 
+Below `BOTILLE_MIN_FREE_GIB` (default 30), the launcher checks the expanded archive size while decompressing.  For a matching rootless Podman machine with a verified writable share, a private directory under the Mac's `/private/tmp` holds both the tar and the guest loader's temporary files.  Otherwise the launcher uses the selected Podman connection directly.  This check cannot predict space needed for every new store path.
+
+The local builder uses a single container name to serialize builds against `botille-build`.  After export it roots the last archive and asks Nix to collect the excess over `BOTILLE_BUILD_CACHE_GIB` (default 10).  The budget is a target because Nix preserves rooted paths.
+
 ## Tech Choices
 
 - **Everything is Nix** — flake app, container image, no separate build tool
@@ -157,7 +164,10 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── entrypoint.nix    → builds entrypoint via replaceVarsWith
 │   ├── firewall.nix      → OCI hook: iptables LAN-blocking script
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
-│   ├── launcher.nix      → launcher script (podman load + podman run)
+│   ├── launcher.nix      → launcher options and session startup
+│   ├── storage.py        → image loading, retention and collection checks
+│   ├── gc-store.sh       → locked Nix root retirement and collection
+│   ├── session-tmp.sh    → disposable home directory mounts
 │   └── tests.nix         → NixOS VM tests for AI tool smoke checks
 ├── packages.container    → OCI image
 ├── apps.default          → launcher shell script
@@ -169,7 +179,7 @@ flake.nix                 → thin orchestrator wiring modules together
 
 1. User runs `nix run 'github:mjaskelioff/botille'`
 2. Nix builds the launcher script (which depends on the container image, so both are built/cached)
-3. Script queries Podman for the immutable image tag and loads the image if it is absent; other image versions remain available
+3. The launcher checks storage, loads a missing image and runs any due maintenance
 4. Script runs container with:
    - Physical host `$PWD` → `/work/<name>-<hash>` bind mount
    - `botille-home` volume → `/home/user`

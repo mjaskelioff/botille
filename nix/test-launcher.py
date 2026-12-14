@@ -9,6 +9,56 @@ import sys
 import tempfile
 
 
+ENTRYPOINT = "/nix/store/" + "0" * 32 + "-entrypoint.sh"
+
+
+def check_storage(source):
+    import gzip
+    import importlib.util
+    from unittest.mock import patch
+
+    spec = importlib.util.spec_from_file_location("storage", source)
+    storage = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(storage)
+
+    current = "botille:" + "1" * 32
+    old = "botille:" + "2" * 32
+    with patch.object(storage, "query") as query:
+        # An ambiguous list of old releases must not guess a rollback order.
+        query.return_value = f"localhost/{old}\nlocalhost/botille:" + "3" * 32
+        assert not storage.legacy_history(current, "botille-nix")
+        query.side_effect = [f"localhost/{old}\nlocalhost/botille:my-test",
+                             "id " + json.dumps([ENTRYPOINT])]
+        assert storage.legacy_history(current, "botille-nix")[0]["tag"] == old
+
+    conn = {"Name": "vm", "Default": True, "IsMachine": True,
+            "URI": "ssh://core@127.0.0.1:1234/run/user/1000/podman/podman.sock"}
+    machine = {"Rootful": False, "SSHConfig": {"Port": 1234, "RemoteUsername": "core"}}
+    with patch.dict(os.environ, {}, clear=True), patch.object(storage, "query") as query:
+        query.side_effect = [json.dumps([conn]), json.dumps([machine])]
+        assert storage.selected_machine() == "vm"
+        machine["SSHConfig"]["Port"] = 4321
+        query.side_effect = [json.dumps([conn]), json.dumps([machine])]
+        assert storage.selected_machine() is None
+        os.environ["CONTAINER_HOST"] = "ssh://remote"
+        assert storage.selected_machine() is None
+
+    with tempfile.TemporaryDirectory() as folder:
+        # The compressed file fits, but its contents would fill the store.
+        archive = Path(folder, "test.tar.gz")
+        archive.write_bytes(gzip.compress(bytes(4096)))
+        with patch.object(storage, "selected_machine", return_value=None), \
+                patch.object(subprocess, "run") as run:
+            try:
+                storage.load(current, archive, "darwin", 2048, True)
+            except RuntimeError as error:
+                assert "unpacked image" in str(error)
+            else:
+                raise AssertionError("an oversized image passed the preflight")
+            run.assert_not_called()
+    print("Image history, connection and archive checks passed.")
+
+
 def podman():
     args = sys.argv[2:]
     hooks = args[:1] == ["--hooks-dir"]
@@ -17,15 +67,21 @@ def podman():
     record = {"args": args, "hooks": hooks}
     image = Path(os.environ["TEST_PODMAN_IMAGE"])
     status = 0
-    if args[0] == "run":
-        assert image.exists(), "attempted to run an absent image"
-        assert "--rm" in args[:args.index("botille:mock-image")]
+    if args[0] == "info":
+        print(100 * 1024**3, int(os.environ.get("TEST_USED_GIB", 1)) * 1024**3, "/store")
+    elif args[:3] == ["system", "connection", "list"]:
+        print("test-machine")
+    elif args[0] == "run":
+        assert "--rm" in args[:args.index("--entrypoint")]
+        assert ENTRYPOINT in args
+        if "botille:mock-image" in args or "id-mock-image" in args:
+            assert image.exists(), "attempted to run an absent image"
         if "--cidfile" in args:
             cidfile = Path(args[args.index("--cidfile") + 1])
             cidfile.write_text("collector")
             print("botille: awaiting store check", flush=True)
             record["reply"] = sys.stdin.readline().strip()
-            status = 0 if record["reply"] == "collect" else 1
+            status = 0 if record["reply"] == "collect" else 75
         else:
             record["stdin"] = sys.stdin.read() if "-i" in args else ""
             print('{"ok":true}')
@@ -33,12 +89,25 @@ def podman():
         assert args[-1] == "collector"
         print("test-store")
     elif args[0] == "ps":
-        assert args[1:] == ["-aq", "--no-trunc", "--filter", "volume=test-store"]
-        print(os.environ.get("TEST_STORE_USERS", "collector"))
+        if args[-1].startswith("ancestor="):
+            assert args[1:-1] == ["-aq", "--filter"]
+            if args[-1] == "ancestor=id-occupied":
+                print("stopped-container")
+        else:
+            assert args[1:] == ["-aq", "--no-trunc", "--filter", "volume=test-store"]
+            print(os.environ.get("TEST_STORE_USERS", "collector"))
     elif args[:2] == ["machine", "inspect"]:
         print(os.environ.get("TEST_MACHINE_STATE", "running"))
     elif args[:2] == ["image", "exists"]:
-        status = 0 if image.exists() else 1
+        status = 0 if args[-1] != "botille:mock-image" or image.exists() else 1
+    elif args[:2] == ["image", "inspect"]:
+        identity = "id-" + args[-1].split(":")[-1]
+        if args[-2] == "{{.Id}}":
+            print(identity)
+        else:
+            print(identity, json.dumps([ENTRYPOINT]))
+    elif args[:2] == ["image", "rm"]:
+        assert args[2:] == ["--no-prune", "botille:obsolete"]
     elif args[0] == "load":
         image.touch()
         print("Podman image diagnostic")
@@ -79,7 +148,8 @@ def check(launcher, mock_bin, platform):
             records = [json.loads(line) for line in log.read_text().splitlines()]
             inspections = [r for r in records if r["args"][:2] == ["machine", "inspect"]]
             assert bool(inspections) == (platform == "darwin"), records
-            records = [r for r in records if r not in inspections]
+            records = [r for r in records if r not in inspections
+                       and r["args"][0] not in ("system", "info")]
             call = records[-1]
             assert call["args"][0] == "run", records
             assert call["hooks"] == (platform == "linux"), call
@@ -90,11 +160,14 @@ def check(launcher, mock_bin, platform):
             return args[args.index(flag) + 1]
 
         def command(args):
-            return args[args.index("botille:mock-image") + 1:]
+            return args[args.index(ENTRYPOINT) + 1:]
 
         call, records = run(first, "codex", "-p", "review", stdin="a piped prompt\n")
-        assert [r["args"][0] for r in records] == ["image", "load", "run"]
+        assert [r["args"][0] for r in records] == [
+            "image", "load", "image", "image", "inspect", "ps", "run", "run"]
+        assert records[-2]["reply"] == "collect"
         args = call["args"]
+        assert value(args, "--entrypoint") == "/bin/bash"
         workdir = value(args, "-w")
         assert re.fullmatch(r"/work/same-name-[0-9a-f]{16}", workdir), workdir
         assert f"{first.resolve()}:{workdir}" in args
@@ -104,7 +177,7 @@ def check(launcher, mock_bin, platform):
         assert "-i" in args and "-t" not in args
 
         call, records = run(first, "codex")
-        assert [r["args"][0] for r in records] == ["image", "run"], records
+        assert [r["args"][0] for r in records] == ["image", "image", "run"], records
         assert value(call["args"], "-w") == workdir
         assert "--pull=never" in call["args"]
         assert "--cidfile" not in call["args"]
@@ -120,19 +193,63 @@ def check(launcher, mock_bin, platform):
             records = [json.loads(line) for line in log.read_text().splitlines()]
             gc = next(r for r in records if r["args"][0] == "run")
             assert gc["reply"] == reply, gc
-            assert command(gc["args"])[:2] == ["bash", "-euc"]
+            assert "--network=none" in gc["args"]
             assert not Path(value(gc["args"], "--cidfile")).exists()
+        _, records = run(first, "true", env_extra={"TEST_USED_GIB": "71",
+                                                   "TEST_STORE_USERS": "collector\nother"})
+        assert records[-2]["reply"] == "cancel"
+        _, records = run(first, "true")
+        assert records[-2]["reply"] == "collect"
+        _, records = run(first, "true", env_extra={"TEST_USED_GIB": "71",
+                                                   "BOTILLE_MIN_FREE_GIB": "20"})
+        assert [r["args"][0] for r in records] == ["image", "image", "run"]
+        # Preserve the rollback image, referenced images, unrelated tags and
+        # any tag that now belongs to a different image.
+        state = next((root / "state/botille").glob("*.json"))
+        saved = json.loads(state.read_text())
+
+        def version(tag):
+            return {"tag": "botille:" + tag, "id": "id-" + tag, "entrypoint": ENTRYPOINT}
+
+        saved["images"].extend([version("rollback"), version("occupied"), version("obsolete"),
+                                dict(version("retagged"), id="original-id"),
+                                dict(version("unrelated"), tag="elsewhere:unrelated")])
+        state.write_text(json.dumps(saved))
+        _, records = run(first, "true")
+        assert [r["args"] for r in records if r["args"][:2] == ["image", "rm"]] == [
+            ["image", "rm", "--no-prune", "botille:obsolete"]]
+        assert json.loads(state.read_text())["images"] == [
+            version("mock-image"), version("rollback"), version("occupied")]
+
+        # A full backend must still permit manual GC with the last working
+        # image.  An ordinary launch should diagnose insufficient space.
+        image.unlink()
+        state.write_text(json.dumps({"images": [version("rollback")]}))
+        for command_args, expected in [(["--gc"], 0), (["true"], 1)]:
+            log.write_text("")
+            result = subprocess.run([launcher, *command_args], cwd=first,
+                                    env=dict(env, TEST_USED_GIB="100"),
+                                    input="", text=True, capture_output=True)
+            assert result.returncode == expected, result.stderr
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            assert not any(r["args"][0] == "load" for r in records)
+            gc = next(r for r in records if r["args"][0] == "run")
+            assert gc["reply"] == "collect" and "id-rollback" in gc["args"]
+            if expected:
+                assert "insufficient Podman storage" in result.stderr
+        state.write_text(json.dumps({"images": [version("mock-image")]}))
+        image.touch()
         # A prune or a switch to a backend with no image must reload it,
         # even if the old launcher's marker remains on the host.
         marker = root / "state/botille/loaded-image"
-        marker.parent.mkdir(parents=True)
+        marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("stale-image-path")
         image.unlink()
         _, records = run(first, "codex")
-        assert [r["args"][0] for r in records] == ["image", "load", "run"]
+        assert [r["args"][0] for r in records][:3] == ["image", "load", "image"]
         image.unlink()
         _, records = run(first, "codex", env_extra={"TEST_LOAD_STATUS": "125"})
-        assert [r["args"][0] for r in records] == ["image", "load", "image", "run"]
+        assert [r["args"][0] for r in records][:3] == ["image", "load", "image"]
         call, _ = run(alias, "codex")
         assert value(call["args"], "-w") == workdir
         call, _ = run(second, "codex")
@@ -148,7 +265,7 @@ def check(launcher, mock_bin, platform):
         call, _ = run(first, "--", *forwarded)
         assert command(call["args"]) == forwarded
         call, _ = run(first)
-        assert command(call["args"]) == []
+        assert command(call["args"]) == ["/bin/bash"]
 
         claude = home / ".claude"
         claude.mkdir()
@@ -194,5 +311,7 @@ def check(launcher, mock_bin, platform):
 if __name__ == "__main__":
     if sys.argv[1] == "--podman":
         podman()
+    elif sys.argv[1] == "--storage":
+        check_storage(sys.argv[2])
     else:
         check(*sys.argv[1:])

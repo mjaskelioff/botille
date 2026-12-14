@@ -7,7 +7,7 @@ exec 9>/var/nix-store/.botille-init.lock
 flock 9
 echo "botille: awaiting store check"
 read -r -t 60 reply
-[[ "$reply" == collect ]] || exit 1
+[[ "$reply" == collect ]] || exit 75
 
 current=${BOTILLE_IMAGE_CLOSURE:?}
 roots=/nix/var/nix/gcroots

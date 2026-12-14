@@ -200,15 +200,23 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 |---|---|---|
 | `/work/<name>-<hash>` | bind: physical host `$PWD` | Project files (read-write) |
 | `/home/user` | `botille-home` | Credentials, configs, shell history |
-| `/var/nix-store` | `botille-nix` | Nix store (persists `nix shell`/`nix-env` installs) |
+| `/var/nix-store` | `botille-nix` | Nix store and installed packages |
 
-Podman removes each container and its temporary files when the session ends.  Save work in the project directory or a named volume.
+Each launch gets private `/tmp`, `/var/tmp`, `~/tmp`, `~/.codex/tmp` and `~/.cache` directories, including the Python and npm caches.  Podman removes these files when the session ends.  Existing files under those paths in the home volume stay on disk, hidden by the session mounts.  An explicit mount at one of those paths takes precedence.
 
-To reclaim space after image updates, close the other sessions and run `botille --gc` from a project directory.  From this checkout, run `nix run .# -- --gc`.  The command requires exclusive use of the Nix volume.  To find running or stopped containers that use the default volume, run `podman ps -a --filter volume=botille-nix`.
+Save work in the project directory.  Projects still share the rest of the home volume, including credentials, history and agent configuration.  A tool that writes elsewhere in the home directory can leave files visible to other projects.
 
-Botille releases the Nix roots that protect older image versions, then runs `nix-store --gc`.  Nix keeps the current image and packages that still have roots.  It also collects unused development dependencies, so later builds can require downloads.
+### Disk usage
 
-Reset all state: `podman volume rm botille-home botille-nix`
+Botille keeps the current Podman image and the previous version for rollback.  It removes older tracked tags only after checking that their image IDs still match and no running or stopped container uses them.  On the first launch with this feature, Botille can recognize one previous version in the default store.  If several older versions are present, it leaves them alone.
+
+The launcher tries to collect the Nix store on an image change and whenever Podman has less than **30 GiB** free.  Set `BOTILLE_MIN_FREE_GIB` on the host to change the threshold.  Zero disables the low-space trigger.  If another container uses the named store volume, Botille retries on a later launch.  Collection releases older image roots and removes unrooted paths, including some development dependencies.  Later builds may need to download them again.  Nix keeps packages referenced by installed profiles.
+
+To collect now, close the other sessions and run `botille --gc` from a project directory, or `nix run .# -- --gc` from this checkout.  Check for running or stopped containers with `podman ps -a --filter volume=botille-nix`.
+
+On macOS, if space is low and the selected rootless VM can write to the Mac's `/private/tmp`, Botille expands the archive there and uses that directory for Podman's temporary files.  The VM still needs room for the installed image and new Nix store paths.
+
+After a successful export, `scripts/mac-build-image.sh` trims the separate `botille-build` store towards **10 GiB**.  Set `BOTILLE_BUILD_CACHE_GIB` to change this target.  The last exported archive and other rooted paths stay available even if they exceed the target.  The host's `.botille-image-cache` is separate and can be deleted after import.
 
 ## 🛡️ Security
 
@@ -227,7 +235,7 @@ See [DESIGN.md](DESIGN.md) for the full threat model.
 - **First run is slow** — Nix store is copied to the persistent volume. Subsequent runs reuse it.
 - **`podman load` fails with `copy_file_range: is a directory`**: that image already exists.  The launcher checks its immutable tag before loading.  For manual loading, remove only the tag you intend to reload first.
 - **macOS reports `Required system: aarch64-linux`**: the exact image is missing from the readable caches.  Run `bash ~/git/botille/scripts/mac-build-image.sh ~/git/botille`, then run the import command it prints.  Retry Botille from your project directory.
-- **Old image versions consume space**.  See [Volumes](#volumes) for the `--gc` command.  Podman stores the images separately from the Nix volume.
+- **Old image versions consume space**.  See [Disk usage](#disk-usage) for automatic cleanup, `--gc` and storage settings.
 - **Reset everything** — `podman volume rm botille-home botille-nix` removes all persistent state.
 
 ## CI image publication

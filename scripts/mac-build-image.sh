@@ -11,6 +11,11 @@
 set -euo pipefail
 
 flake=${1:-.}
+budget=${BOTILLE_BUILD_CACHE_GIB:-10}
+if ! [[ "$budget" =~ ^[0-9]{1,6}$ ]]; then
+  echo "botille: BOTILLE_BUILD_CACHE_GIB must be a nonnegative integer" >&2
+  exit 1
+fi
 case "$(uname -m)" in
   arm64 | aarch64) linux_system=aarch64-linux ;;
   *)
@@ -41,18 +46,29 @@ trusted_keys=$(nix eval --raw --file "$script_dir/../nix/caches.nix" keys)
 
 echo "botille: building $drv in a podman container (first run downloads several GB)" >&2
 podman volume create botille-build >/dev/null 2>&1 || true
-podman run --rm --security-opt=label=disable \
+# The name prevents two builders from collecting each other's inputs between
+# the copy, realise and export commands.
+podman run --rm --name botille-image-builder --security-opt=label=disable \
   -v "$cache_dir:/cache" \
   -v botille-build:/nix \
   docker.io/nixos/nix:latest \
-  sh -c "
-    set -e
-    nix --extra-experimental-features nix-command copy --derivation --no-check-sigs --from file:///cache '$drv'
-    nix-store --realise '$drv' \
-      --option extra-substituters '$substituters' \
-      --option extra-trusted-public-keys '$trusted_keys'
-    nix --extra-experimental-features nix-command copy --no-check-sigs --to file:///cache '$out'
-  "
+  bash -euc '
+    nix --extra-experimental-features nix-command copy --derivation --no-check-sigs --from file:///cache "$1"
+    nix-store --realise "$1" \
+      --option extra-substituters "$3" \
+      --option extra-trusted-public-keys "$4"
+    nix --extra-experimental-features nix-command copy --no-check-sigs --to file:///cache "$2"
+
+    # Keep the exported archive available for local image tests.  Nix also
+    # protects the builder profile and any other rooted paths.
+    ln -sfn "$2" /nix/var/nix/gcroots/botille-last-export
+    limit=$((10#$5 * 1024 * 1024 * 1024))
+    read -r used _ < <(du -s -B1 /nix/store)
+    if (( used > limit )); then
+      echo "botille: trimming the image builder cache to $5 GiB" >&2
+      nix-store --gc --quiet --max-freed "$((used - limit))"
+    fi
+  ' botille-builder "$drv" "$out" "$substituters" "$trusted_keys" "$budget"
 
 echo
 echo "botille: image built: $out"

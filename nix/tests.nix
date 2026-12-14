@@ -46,10 +46,10 @@ let
         };
         podman = mockPodman;
       };
-      container = pkgs.writeText "mock-botille-image" "";
+      container = pkgs.writeText "mock-botille-image" "archive";
       image = "botille:mock-image";
       hooksDir = if isDarwin then null else "/mock/hooks";
-      podmanFlags = [ ];
+      podmanFlags = [ "-v" "test-store:/var/nix-store" ];
     };
 
   subtestScript = builtins.concatStringsSep "\n" (
@@ -62,6 +62,7 @@ let
 in
 {
   launcher-args = pkgs.runCommand "botille-launcher-tests" { } ''
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} --storage ${./storage.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher false)} ${mockPodman}/bin linux
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher true)} ${mockPodman}/bin darwin
     touch $out
@@ -138,6 +139,12 @@ in
       with subtest("piped stdin"):
           output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
           assert output == "piped-input"
+
+      with subtest("temporary files belong to one session"):
+          dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'
+          launch(shlex.join(["bash", "-euc", f'for d in {dirs}; do touch "$d/scratch-marker"; done']))
+          launch(shlex.join(["bash", "-euc", f'for d in {dirs}; do test ! -e "$d/scratch-marker"; done']),
+                 "/home/${testUser}/other/project")
 
       with subtest("collect retired images and keep user packages"):
         launch(shlex.join(["bash", "-euc", """
