@@ -202,6 +202,12 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 | `/home/user` | `botille-home` | Credentials, configs, shell history |
 | `/var/nix-store` | `botille-nix` | Nix store (persists `nix shell`/`nix-env` installs) |
 
+Podman removes each container and its temporary files when the session ends.  Save work in the project directory or a named volume.
+
+To reclaim space after image updates, close the other sessions and run `botille --gc` from a project directory.  From this checkout, run `nix run .# -- --gc`.  The command requires exclusive use of the Nix volume.  To find running or stopped containers that use the default volume, run `podman ps -a --filter volume=botille-nix`.
+
+Botille releases the Nix roots that protect older image versions, then runs `nix-store --gc`.  Nix keeps the current image and packages that still have roots.  It also collects unused development dependencies, so later builds can require downloads.
+
 Reset all state: `podman volume rm botille-home botille-nix`
 
 ## 🛡️ Security
@@ -221,7 +227,7 @@ See [DESIGN.md](DESIGN.md) for the full threat model.
 - **First run is slow** — Nix store is copied to the persistent volume. Subsequent runs reuse it.
 - **`podman load` fails with `copy_file_range: is a directory`**: that image already exists.  The launcher checks its immutable tag before loading.  For manual loading, remove only the tag you intend to reload first.
 - **macOS reports `Required system: aarch64-linux`**: the exact image is missing from the readable caches.  Run `bash ~/git/botille/scripts/mac-build-image.sh ~/git/botille`, then run the import command it prints.  Retry Botille from your project directory.
-- **Old image versions consume space**: each image retains a root under `/nix/var/nix/gcroots/botille-images`.  Remove roots only for versions no container needs, then run `nix-store --gc`.  Rooted user-installed packages remain registered across updates.
+- **Old image versions consume space**.  See [Volumes](#volumes) for the `--gc` command.  Podman stores the images separately from the Nix volume.
 - **Reset everything** — `podman volume rm botille-home botille-nix` removes all persistent state.
 
 ## CI image publication

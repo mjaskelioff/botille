@@ -19,8 +19,22 @@ def podman():
     status = 0
     if args[0] == "run":
         assert image.exists(), "attempted to run an absent image"
-        record["stdin"] = sys.stdin.read() if "-i" in args else ""
-        print('{"ok":true}')
+        assert "--rm" in args[:args.index("botille:mock-image")]
+        if "--cidfile" in args:
+            cidfile = Path(args[args.index("--cidfile") + 1])
+            cidfile.write_text("collector")
+            print("botille: awaiting store check", flush=True)
+            record["reply"] = sys.stdin.readline().strip()
+            status = 0 if record["reply"] == "collect" else 1
+        else:
+            record["stdin"] = sys.stdin.read() if "-i" in args else ""
+            print('{"ok":true}')
+    elif args[0] == "inspect":
+        assert args[-1] == "collector"
+        print("test-store")
+    elif args[0] == "ps":
+        assert args[1:] == ["-aq", "--no-trunc", "--filter", "volume=test-store"]
+        print(os.environ.get("TEST_STORE_USERS", "collector"))
     elif args[:2] == ["machine", "inspect"]:
         print(os.environ.get("TEST_MACHINE_STATE", "running"))
     elif args[:2] == ["image", "exists"]:
@@ -93,6 +107,21 @@ def check(launcher, mock_bin, platform):
         assert [r["args"][0] for r in records] == ["image", "run"], records
         assert value(call["args"], "-w") == workdir
         assert "--pull=never" in call["args"]
+        assert "--cidfile" not in call["args"]
+        call, _ = run(first, "--", "--gc")
+        assert command(call["args"]) == ["--gc"]
+        for users, reply in [("collector", "collect"), ("collector\nother", "cancel"),
+                             ("", "cancel"), ("other", "cancel")]:
+            log.write_text("")
+            result = subprocess.run([launcher, "--gc"], cwd=first,
+                                    env=dict(env, TEST_STORE_USERS=users),
+                                    input="", text=True, capture_output=True, timeout=10)
+            assert (result.returncode == 0) == (reply == "collect"), result.stderr
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            gc = next(r for r in records if r["args"][0] == "run")
+            assert gc["reply"] == reply, gc
+            assert command(gc["args"])[:2] == ["bash", "-euc"]
+            assert not Path(value(gc["args"], "--cidfile")).exists()
         # A prune or a switch to a backend with no image must reload it,
         # even if the old launcher's marker remains on the host.
         marker = root / "state/botille/loaded-image"
@@ -146,7 +175,8 @@ def check(launcher, mock_bin, platform):
         # A cold image marker makes sure a bad flag fails before any podman
         # call: the image must not be removed and reloaded over a typo.
         cold = dict(env, XDG_STATE_HOME=str(root / "cold-state"))
-        for args in [["--port"], ["--volume"], ["--host-port", "invalid"]]:
+        for args in [["--port"], ["--volume"], ["--host-port", "invalid"],
+                     ["--gc", "true"], ["-v", "data:/tmp", "--gc"]]:
             log.write_text("")
             result = subprocess.run([launcher, *args], cwd=first, env=cold,
                                     input="", text=True, capture_output=True)

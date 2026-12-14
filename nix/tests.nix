@@ -139,6 +139,29 @@ in
           output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
           assert output == "piped-input"
 
+      with subtest("collect retired images and keep user packages"):
+        launch(shlex.join(["bash", "-euc", """
+          roots=/nix/var/nix/gcroots
+          echo retired > /tmp/closure-info
+          old=$(nix-store --add /tmp/closure-info)
+          ln -s "$old" "$roots/botille-images/$(basename "$old")"
+          ln -s "$old" "$roots/botille-image"
+          echo "$old" > old-path
+          echo installed > /tmp/user-package
+          user=$(nix-store --add /tmp/user-package)
+          ln -s "$user" "$roots/user-package"
+        """]))
+        launch("--gc")
+        launch("--gc")
+        launch(shlex.join(["bash", "-euc", """
+          roots=/nix/var/nix/gcroots
+          test ! -L "$roots/botille-image"
+          test ! -L "$roots/botille-images/$(basename "$(cat old-path)")"
+          test ! -e "$(cat old-path)"
+          test "$(cat "$roots/user-package")" = installed
+          nix-store --check-validity "$BOTILLE_IMAGE_CLOSURE"
+        """]))
+
       with subtest("devshell at the project path"):
           machine.succeed(${builtins.toJSON (runAs "echo 'export BOTILLE_TEST_DEVSHELL=loaded' > .envrc")})
           launch("--devshell bash -c 'test $BOTILLE_TEST_DEVSHELL = loaded'")

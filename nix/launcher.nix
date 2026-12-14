@@ -68,8 +68,18 @@ pkgs.writeShellApplication {
     host_ports=(${hostPortsInit})
     volume_flags=()
     container_args=()
+    collect=false
+    original_count=$#
     while [ $# -gt 0 ]; do
       case "$1" in
+        --gc)
+          if [ "$original_count" -ne 1 ]; then
+            echo "botille: --gc must be used on its own" >&2
+            exit 1
+          fi
+          collect=true
+          shift
+          ;;
         --allow-lan)
           allow_lan=true
           shift
@@ -160,7 +170,7 @@ pkgs.writeShellApplication {
     fi
 
     tty_flags=(-i)
-    if [ -t 0 ] && [ -t 1 ]; then
+    if [ "$collect" = false ] && [ -t 0 ] && [ -t 1 ]; then
       tty_flags+=(-t)
     fi
     # Forward host terminal identity so CLI tools (claude, delta, etc.)
@@ -271,34 +281,58 @@ pkgs.writeShellApplication {
       volume_flags+=("-v" "$_proj:$_cfg/projects/$_container_proj")
     fi
 
-    cidfile=$(mktemp -u "/tmp/botille-cid.XXXXXX")
-    cleanup() {
-      if [ -f "$cidfile" ]; then
-        ( podman rm "$(cat "$cidfile")" >/dev/null 2>&1; rm -f "$cidfile" ) &
-        disown
-      fi
+    run_container() {
+      # Podman owns cleanup even when the client loses its connection.
+      # shellcheck disable=SC2086
+      exec podman ${hooksFlag} run --rm \
+        ${staticFlags} \
+        "''${tty_flags[@]}" \
+        $lan_annotation \
+        $host_port_annotation \
+        $term_env \
+        $devshell_env \
+        $tz_env \
+        $tz_mount \
+        "''${port_flags[@]}" \
+        "''${volume_flags[@]}" \
+        --pull=never \
+        --detach-keys="" \
+        "$@" \
+        -e "BOTILLE_WORKDIR=$container_workdir" \
+        -w "$container_workdir" \
+        -v "$host_workdir:$container_workdir" \
+        "$image" "''${container_args[@]}"
     }
-    trap cleanup EXIT
 
     echo "botille: starting container" >&2
-    # shellcheck disable=SC2086
-    podman ${hooksFlag} run \
-      ${staticFlags} \
-      "''${tty_flags[@]}" \
-      $lan_annotation \
-      $host_port_annotation \
-      $term_env \
-      $devshell_env \
-      $tz_env \
-      $tz_mount \
-      "''${port_flags[@]}" \
-      "''${volume_flags[@]}" \
-      --pull=never \
-      --detach-keys="" \
-      --cidfile "$cidfile" \
-      -e "BOTILLE_WORKDIR=$container_workdir" \
-      -w "$container_workdir" \
-      -v "$host_workdir:$container_workdir" \
-      "$image" "''${container_args[@]}"
+    if [ "$collect" = false ]; then
+      run_container
+    fi
+
+    # The collector locks the store before we check for other users.  A
+    # concurrent launch must either appear here or wait for collection.
+    state=$(mktemp -d)
+    trap 'rm -f "$state/cid"; rmdir "$state"' EXIT
+    container_args=(bash -euc "$(<${./gc-store.sh})")
+    coproc COLLECTOR { run_container --cidfile "$state/cid"; }
+    pid=$COLLECTOR_PID
+    while IFS= read -r line; do
+      if [[ "$line" == "botille: awaiting store check" ]]; then
+        cid=$(<"$state/cid")
+        volume=$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/var/nix-store"}}{{.Name}}{{end}}{{end}}' "$cid")
+        if [[ -z "$volume" ]]; then
+          echo "botille: --gc requires a named Nix store volume" >&2
+          echo cancel >&"''${COLLECTOR[1]}"
+        elif ! users=$(podman ps -aq --no-trunc --filter "volume=$volume") || [[ -z "$cid" || "$users" != "$cid" ]]; then
+          echo "botille: GC requires exclusive use of $volume.  Check podman ps -a --filter volume=$volume." >&2
+          echo cancel >&"''${COLLECTOR[1]}"
+        else
+          echo collect >&"''${COLLECTOR[1]}"
+        fi
+      else
+        printf '%s\n' "$line"
+      fi
+    done <&"''${COLLECTOR[0]}"
+    wait "$pid"
   '';
 }
