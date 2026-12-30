@@ -11,6 +11,11 @@ Run coding agents inside a rootless Podman container.  Linux and macOS block LAN
 - Rootless Podman host support — on Linux the Podman binary itself is provided by Nix, but your host must support rootless containers (user namespaces enabled, `/etc/subuid` + `/etc/subgid` configured). On NixOS, `virtualisation.podman.enable = true` handles this.
 - Supported platforms: `x86_64-linux`, `aarch64-linux`; `aarch64-darwin` with limitations (see [macOS](#-macos))
 
+On Linux, if the distribution's rootless `podman info` works but the
+Nix-provided Podman fails during startup, set `BOTILLE_USE_HOST_PODMAN=1`
+to use the Podman on your `PATH`.  The launcher still uses the other
+Linux tools supplied by Nix.  macOS always uses the host Podman.
+
 ## 🔒 What it does
 
 - 📦 Builds a reproducible OCI container image with Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, Pi, Nix, git, and common dev tools

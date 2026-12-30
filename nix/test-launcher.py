@@ -326,6 +326,19 @@ def check(launcher, mock_bin, platform):
         def command(args):
             return args[args.index(ENTRYPOINT) + 1:]
 
+        if platform == "linux":
+            # Distinguish the Podman on the user's PATH from the packaged one.
+            host = root / "podman"
+            host.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                            "os.environ['TEST_RAM_GIB'] = '16'\n"
+                            f"os.execv({str(Path(mock_bin) / 'podman')!r}, sys.argv)\n")
+            host.chmod(0o755)
+            for choice, ram in [("0", 32), ("1", 16)]:
+                selected = dict(env, PATH=f"{root}:{env['PATH']}", BOTILLE_USE_HOST_PODMAN=choice)
+                report = subprocess.check_output([launcher, "status"], cwd=first,
+                                                 env=selected, text=True)
+                assert f"{ram}.0 GiB RAM" in report, report
+
         # These commands must work on an empty backend without touching the
         # project, loading an image or running maintenance.
         for action in ("status", "sessions"):

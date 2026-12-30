@@ -293,8 +293,11 @@ def launch(config, opts, source):
 
 
 def main(config, argv):
-    if config["path"]:
-        os.environ["PATH"] = config["path"] + os.pathsep + os.environ.get("PATH", os.defpath)
+    if config["platform"] == "linux":
+        paths = [config["toolsPath"]] if config["toolsPath"] else []
+        if os.getenv("BOTILLE_USE_HOST_PODMAN") != "1":
+            paths.insert(0, config["podmanBin"])
+        os.environ["PATH"] = os.pathsep.join([*paths, os.environ.get("PATH", os.defpath)])
     try:
         source = os.getcwd()
         if config["platform"] == "darwin":

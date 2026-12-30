@@ -52,8 +52,10 @@ let
       ;
     platform = if isDarwin then "darwin" else "linux";
     architecture = if isAarch64 then "arm64" else "amd64";
-    # The Mac's Podman client must match the server in the selected VM.
-    path = if isDarwin then null else pkgs.lib.makeBinPath ([ pkgs.podman ] ++ linuxTools);
+    # A host Podman can be required by the machine's rootless configuration.
+    # Keep the other Linux tools on PATH in either case.
+    podmanBin = if isDarwin then null else "${pkgs.podman}/bin";
+    toolsPath = if isDarwin then null else pkgs.lib.makeBinPath linuxTools;
     image = if registryImage == null then image else registryImage;
     archive = if registryImage == null then toString container else null;
   };

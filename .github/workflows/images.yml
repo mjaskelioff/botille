@@ -92,6 +92,10 @@ jobs:
 
   verify:
     needs: release
+    # Use the same rootless Ubuntu runtime as the image jobs.  The Nix
+    # Podman binary can fail at user namespace setup on hosted runners.
+    env:
+      BOTILLE_USE_HOST_PODMAN: '1'
     permissions:
       contents: read
       packages: read
@@ -110,6 +114,12 @@ jobs:
         with:
           name: image-release
           path: release
+      - name: Check rootless Podman on the runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y podman
+          podman --version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
       - name: Test the candidate pins and restart from the local cache
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -122,4 +132,9 @@ jobs:
           nix run .#registry-codex -- "${opts[@]}" --version
           nix run .#registry-full -- "${opts[@]}" codex --version
           docker logout ghcr.io
+          system="$(uname -m)-linux"
+          for variant in codex full; do
+            ref=$(jq -er --arg v "$variant" --arg s "$system" '.images[$v][$s]' nix/images.json)
+            podman image exists "$ref"
+          done
           nix run --offline .#registry-codex -- "${opts[@]}" --version
