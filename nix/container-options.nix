@@ -10,6 +10,12 @@ let
 in
 {
   options = {
+    volumePrefix = mkOption {
+      type = types.strMatching "[a-zA-Z0-9][a-zA-Z0-9_.-]*";
+      default = "botille";
+      description = "Namespace for project homes, stores and named logins.";
+    };
+
     resourceProfile = mkOption {
       type = types.enum [
         "review"
@@ -58,7 +64,7 @@ in
     volumes = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      description = "Volume mounts passed to podman run as -v flags.";
+      description = "Podman -v flags.  Mounts at ${home} or /var/nix-store override project storage.";
       example = [ "/host/path:/container/path:Z" ];
     };
 
@@ -137,10 +143,8 @@ in
   # merge (append) rather than replace. Scalar types use mkDefault so
   # extraContainerModules can override with a plain assignment.
   config = {
-    volumes = [
-      "botille-home:${home}"
-      "botille-nix:/var/nix-store"
-    ];
+    # The launcher supplies the home and store after resolving the physical
+    # project path.  An explicit mount at either destination takes precedence.
 
     dns = [
       "1.1.1.1"

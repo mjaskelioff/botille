@@ -211,10 +211,14 @@ def check(launcher, mock_bin, platform):
         assert "--label" not in records[-2]["args"]
         args = call["args"]
         assert value(args, "--entrypoint") == "/bin/bash"
+        assert value(args, "--network") == "pasta:-4,--map-gw"
         workdir = value(args, "-w")
         assert re.fullmatch(r"/work/same-name-[0-9a-f]{16}", workdir), workdir
         assert f"{first.resolve()}:{workdir}" in args
         assert f"BOTILLE_WORKDIR={workdir}" in args
+        home_spec = "botille-home-" + workdir[-16:] + ":/home/user"
+        assert home_spec in args and "botille-home:/home/user" not in args
+        assert home_spec in records[-2]["args"]
         assert f"io.botille.project={Path(workdir).name}" in args
         assert "io.botille.session=true" in args and "io.botille.profile=standard" in args
         assert "--memory=6144m" in args and "--cpus=4" in args
@@ -229,7 +233,7 @@ def check(launcher, mock_bin, platform):
         assert "--cidfile" not in call["args"]
         call, _ = run(first, "--", "--gc")
         assert command(call["args"]) == ["--gc"]
-        for action in ("status", "sessions", "--profile"):
+        for action in ("status", "sessions", "--profile", "migrate", "--identity"):
             call, _ = run(first, "--", action)
             assert command(call["args"]) == [action]
         for flags, overrides, memory, cpus in [
@@ -322,8 +326,13 @@ def check(launcher, mock_bin, platform):
         assert [r["args"][0] for r in records][:3] == ["image", "load", "image"]
         call, _ = run(alias, "codex")
         assert value(call["args"], "-w") == workdir
+        assert home_spec in call["args"]
         call, _ = run(second, "codex")
         assert value(call["args"], "-w") != workdir
+        assert home_spec not in call["args"]
+        call, _ = run(first, "-v", "custom:/home/user", "codex", "--identity", "mine")
+        assert home_spec not in call["args"] and "custom:/home/user" in call["args"]
+        assert command(call["args"]) == ["codex", "--identity", "mine"]
 
         forwarded = ["codex", "-p", "review", "--port", "literal", "--allow-lan", "-v", "data"]
         call, _ = run(first, "-p", "127.0.0.1:8000:8000", "--devshell",
@@ -344,9 +353,17 @@ def check(launcher, mock_bin, platform):
         call, _ = run(first, "--share-claude", "claude")
         state_source = claude / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(first.resolve()))
         state_dest = re.sub(r"[^a-zA-Z0-9]", "-", workdir)
-        assert f"{state_source}:/home/user/.claude/projects/{state_dest}" in call["args"]
+        assert not state_source.exists()
         assert f"{claude}/skills:/home/user/.claude/skills:ro" in call["args"]
-        assert state_source.is_dir()
+        codex = home / ".codex"
+        codex.mkdir()
+        (codex / "AGENTS.md").write_text("Instructions\n")
+        (codex / "skills").mkdir()
+        call, _ = run(first, "--share-instructions", "codex")
+        assert f"{codex}/AGENTS.md:/home/user/.codex/AGENTS.md:ro" in call["args"]
+        assert f"{codex}/skills:/home/user/.codex/skills:ro" in call["args"]
+        assert f"{claude}/skills:/home/user/.claude/skills:ro" in call["args"]
+        assert not state_source.exists()
         # --share-memory performs only the project-state mount.
         call, _ = run(first, "--share-memory", "claude")
         assert f"{state_source}:/home/user/.claude/projects/{state_dest}" in call["args"]
@@ -356,7 +373,7 @@ def check(launcher, mock_bin, platform):
         # bash keeps an inherited logical $PWD that names the cwd; the host
         # state directory must still be keyed by the physical path, matching
         # both host Claude Code (process.cwd()) and the workspace identity.
-        call, _ = run(alias, "--share-claude", "claude", env_extra={"PWD": str(alias)})
+        call, _ = run(alias, "--share-claude", "--share-memory", "claude", env_extra={"PWD": str(alias)})
         assert f"{state_source}:/home/user/.claude/projects/{state_dest}" in call["args"]
 
         # A cold image marker makes sure a bad flag fails before any podman
@@ -364,7 +381,10 @@ def check(launcher, mock_bin, platform):
         cold = dict(env, XDG_STATE_HOME=str(root / "cold-state"))
         for args in [["--port"], ["--volume"], ["--host-port", "invalid"], ["--profile"],
                      ["--profile="], ["--profile", "invalid"], ["status", "codex"],
-                     ["--profile", "review", "--gc"],
+                     ["--profile", "review", "--gc"], ["--identity"], ["--identity=codex:../bad"],
+                     ["--identity", "unknown:work"], ["--identity", "codex:one", "--identity=pi:two"],
+                     ["--identity=codex:work", "true"],  # explicit store override in this fixture
+                     ["--apply"], ["migrate", "true"], ["migrate", "--allow-lan"],
                      ["--gc", "true"], ["-v", "data:/tmp", "--gc"]]:
             log.write_text("")
             result = subprocess.run([launcher, *args], cwd=first, env=cold,

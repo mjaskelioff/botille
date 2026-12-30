@@ -49,7 +49,12 @@ let
       container = pkgs.writeText "mock-botille-image" "archive";
       image = "botille:mock-image";
       hooksDir = if isDarwin then null else "/mock/hooks";
-      podmanFlags = [ "-v" "test-store:/var/nix-store" ];
+      podmanFlags = [
+        "-v"
+        "test-store:/var/nix-store"
+        "--network"
+        "pasta:-4,--map-gw"
+      ];
     };
 
   subtestScript = builtins.concatStringsSep "\n" (
@@ -62,6 +67,7 @@ let
 in
 {
   launcher-args = pkgs.runCommand "botille-launcher-tests" { } ''
+    ${pkgs.python3}/bin/python3 ${./test-homes.py} --helper ${./home-state.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} --storage ${./storage.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher false)} ${mockPodman}/bin linux
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher true)} ${mockPodman}/bin darwin
@@ -88,7 +94,7 @@ in
     nodes.machine = {
       virtualisation = {
         podman.enable = true;
-        diskSize = 32768;
+        diskSize = 65536;
         memorySize = 2048;
       };
       users.users.${testUser} = {
@@ -133,8 +139,8 @@ in
           launch("bash -c 'test ! -e marker'", "/home/${testUser}/other/project")
           launch("bash -c 'test $(cat marker) = project-a'")
           launch("bash -c 'mkdir -p ~/.codex; echo persisted > ~/.codex/botille-test-state'")
-          launch("bash -c 'test $(cat ~/.codex/botille-test-state) = persisted'",
-                 "/home/${testUser}/other/project")
+          launch("bash -c 'test ! -e ~/.codex/botille-test-state'", "/home/${testUser}/other/project")
+          launch("bash -c 'test $(cat ~/.codex/botille-test-state) = persisted'")
 
       with subtest("piped stdin"):
           output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
@@ -142,6 +148,9 @@ in
 
       with subtest("concurrent resource profiles and live statistics"):
           machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-sessions.py} ${pkgs.lib.getExe launcher}")})
+
+      with subtest("project homes, login sharing and migration"):
+          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-homes.py} ${pkgs.lib.getExe launcher} ${pkgs.lib.getExe launcher} botille")})
 
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'

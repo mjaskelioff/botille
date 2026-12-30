@@ -49,7 +49,7 @@ nix run 'github:mjaskelioff/botille' -- --devshell
 nix run 'github:mjaskelioff/botille' -- --port 3000 opencode
 nix run 'github:mjaskelioff/botille' -- -p 8080:3000 -p 9090:9090
 
-# Share the host's global Claude Code config with the container
+# Share read-only Claude instructions and skills
 nix run 'github:mjaskelioff/botille' -- --share-claude claude
 
 # Share only the current project's Claude memory and transcripts
@@ -111,11 +111,94 @@ sessions, older launchers and unrelated processes can also consume RAM.
 If concurrent builds approach capacity, reduce their parallelism or use
 a smaller profile for the next session.
 
-### Sharing your host Claude config
+### Project homes and named logins
 
-`--share-claude` mounts the host's global Claude Code configuration into the container's config directory (`CLAUDE_CONFIG_DIR=/home/user/.claude`): `~/.claude/CLAUDE.md` and `~/.claude/skills` read-only, and the current project's state directory (`~/.claude/projects/<munged path>` — memory, session transcripts) read-write, so container sessions read and update the same project memory as host sessions.  Only these three paths are shared; host credentials, settings, and other projects' transcripts stay outside the container.
+A plain `botille codex` starts with the home and Nix store belonging to
+the current checkout.  Sign in once for that checkout.  Another checkout
+gets its own files, even when the two directories have the same name.
+The identity comes from the physical **path**.  Reusing a path for
+untrusted code reuses its state.  Use a fresh directory for an unfamiliar
+checkout and leave sharing options off.
 
-`--share-memory` performs only the project-state mount, and `--share-claude` implies it.  Use `--share-memory` when the container home has its own agent configuration installed (for example an agent-config clone): the full `--share-claude` mounts would shadow the installed instructions and skills at the same paths, while the memory mount coexists with them.
+To use the same Codex account across trusted projects, pick a name and
+supply it on **each** invocation.
+
+```sh
+botille --identity codex:work codex -c 'cli_auth_credentials_store="file"' login --device-auth
+botille --identity codex:work codex
+# In another trusted checkout
+botille --identity codex:work codex
+```
+
+Only one named login can be selected at a time.  Use up to 48 letters,
+digits, hyphens or underscores, starting with a letter or digit.  Each
+combination of checkout and named login has its own home and store.
+Omitting the flag takes you back to the original project home.  The
+launcher never reads identity choices from the checkout.
+
+An offline helper copies one credential file into that home, saves a
+replacement or logout when the command exits, then removes the working
+copy.  The helper alone mounts the identity volume.  All processes in
+the selected session can read and change the credential.  Only share a
+login with projects you trust.  Git uses the in-memory `cache` helper.
+Botille never imports Git credentials.
+
+| Agent | File exchanged by `--identity` | Other state |
+|---|---|---|
+| [Codex](https://learn.chatgpt.com/docs/auth) | `codex:NAME` shares `~/.codex/auth.json` | Use file storage.  Settings, indexes and transcripts stay local. |
+| [Claude Code](https://code.claude.com/docs/en/authentication) | `claude:NAME` shares `~/.claude/.credentials.json` | Onboarding, account preferences and project history stay local. |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/config/storage.ts) | `gemini:NAME` shares `~/.local/state/gemini/.gemini/oauth_creds.json` | Select the authentication method in each home.  Account metadata and settings stay local. |
+| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `pi:NAME` shares `~/.config/pi/auth.json` | This file can include multiple providers.  Sessions and settings stay local. |
+| [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli) | Project only | Sign in separately.  The fallback credential can reside in the same file as configuration. |
+| [OpenCode](https://opencode.ai/docs/cli/providers) | Project only | Sign in separately.  The v2 database stays in the project home. |
+
+Both projects can run concurrently.  Each receives the login as it
+existed at startup.  If both refresh it differently, the first completed
+update wins and the other launcher reports a conflict.  A second use of
+the same identity in the same checkout must wait for the first to exit.
+An interrupted helper can leave a working copy in that identity's project
+home.  The next checkout of the login replaces it.  You may need to sign
+in again after an interruption, conflicting refresh or provider revocation.
+
+### Migrating an existing shared home
+
+Migration is optional.  Stop sessions using the old home first.  From
+each checkout, preview the files that match its current container path.
+Use the same identity for migration and subsequent launches.
+
+```sh
+botille migrate --identity codex:work
+botille migrate --identity codex:work --apply
+botille --identity codex:work codex
+```
+
+Omit `--identity codex:work` from both migration commands to copy only
+project history into the ordinary project home.  Preview reports counts
+and credential availability without printing file contents or creating
+destination volumes.  It may load the pinned image.  Only `--apply`
+copies files.  Existing destinations are skipped.  Interrupted copies
+can be retried.  Symlinks are refused.
+
+Botille copies the matching Claude project directory and Codex rollouts
+whose first session record names this exact workspace.  It skips global
+logs, databases, settings, unscoped sessions from the old `/work` layout
+and other agents' history.  Imported Codex files may need reindexing by
+the CLI.  With an identity selected, it also seeds that one login if the
+identity has no credential.  The old home stays read-only during migration.
+The previous launcher can still use `botille-home` and `botille-nix`.
+Its credentials may expire independently after a token refresh.
+
+### Sharing instructions
+
+`--share-instructions` mounts the host's `~/.codex/AGENTS.md`,
+`~/.codex/skills`, `~/.claude/CLAUDE.md` and `~/.claude/skills` read-only
+when present.  `--share-claude` selects just the two Claude paths.
+These mounts hide any corresponding files in the project home for that
+session.  Neither option shares the host's login.
+
+To share the host's Claude memory and transcripts for this project
+read-write, add `--share-memory` explicitly.  Earlier launchers implied
+this when using `--share-claude`.  Use both flags to retain that behaviour.
 
 Inside the container, `claude-yolo` is a shell alias for `claude --dangerously-skip-permissions` — it runs Claude Code with no permission prompts.
 
@@ -128,9 +211,9 @@ botille codex -c 'cli_auth_credentials_store="file"' login --device-auth
 botille codex
 ```
 
-Enable device-code login in your ChatGPT account or workspace if required.  Open the displayed link in your host browser and enter the code.  This flow does not need an inbound callback port.  Codex stores its file-based credentials and local state under `/home/user/.codex`, inside `botille-home`.  Keep the credential store set to `file` if you customize Codex configuration.  See the [Codex authentication documentation](https://learn.chatgpt.com/docs/auth).
+Enable device-code login in your ChatGPT account or workspace if required.  Open the displayed link in your host browser and enter the code.  This flow does not need an inbound callback port.  Codex stores its file-based credentials and local state under `/home/user/.codex`, inside the selected project home.  Keep the credential store set to `file` if you customize Codex configuration.  See the [Codex authentication documentation](https://learn.chatgpt.com/docs/auth).
 
-Each project has a distinct working directory, so Codex can distinguish saved sessions and project trust while sharing the container's login.  Codex retains its normal sandbox and approval behavior.  Its packaged `bubblewrap` provides the inner Linux sandbox, including on macOS through the Podman VM.  The entrypoint releases its startup mount capability before running commands so it does not conflict with Bubblewrap.
+Each project has a distinct working directory, so Codex can distinguish saved sessions and project trust.  Codex retains its normal sandbox and approval behavior.  Its packaged `bubblewrap` provides the inner Linux sandbox, including on macOS through the Podman VM.  The entrypoint releases its startup mount capability before running commands so it does not conflict with Bubblewrap.
 
 For scripted use, stdin passes through and Botille startup messages go to stderr:
 
@@ -143,7 +226,7 @@ To update the packaged agents, run `nix flake update llm-agents` in the Botille 
 
 ### API keys
 
-Authenticate inside the container on first run.  Credentials persist in the `botille-home` volume.  For Codex API-key login, pass the host key through stdin:
+Authenticate inside the container on first run.  Credentials persist in the selected project home.  For Codex API-key login, pass the host key through stdin:
 
 ```sh
 printf '%s' "$OPENAI_API_KEY" | botille codex -c 'cli_auth_credentials_store="file"' login --with-api-key
@@ -245,20 +328,32 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 | Mount | Podman volume | Purpose |
 |---|---|---|
 | `/work/<name>-<hash>` | bind: physical host `$PWD` | Project files (read-write) |
-| `/home/user` | `botille-home` | Credentials, configs, shell history |
-| `/var/nix-store` | `botille-nix` | Nix store and installed packages |
+| `/home/user` | `botille-home-<key>` | Local credentials, settings and history |
+| `/var/nix-store` | `botille-nix-<key>` | Nix store and installed packages |
+| Helper only | `botille-identity-<agent>-<name>` | One explicitly selected login |
 
 Each launch gets private `/tmp`, `/var/tmp`, `~/tmp`, `~/.codex/tmp` and `~/.cache` directories, including the Python and npm caches.  Podman removes these files when the session ends.  Existing files under those paths in the home volume stay on disk, hidden by the session mounts.  An explicit mount at one of those paths takes precedence.
 
-Save work in the project directory.  Projects still share the rest of the home volume, including credentials, history and agent configuration.  A tool that writes elsewhere in the home directory can leave files visible to other projects.
+The key is the 16-digit workspace hash with an optional agent and identity
+suffix.  Set `volumePrefix` in a wrapper to replace the default `botille`
+prefix.  Explicit mounts at `/home/user` or `/var/nix-store` override
+the matching default and can reintroduce sharing.  Named identities and
+migration require managed volumes.  Use `podman volume ls` to list them.
 
 ### Disk usage
+
+Each home has its own Nix store so a collection sees the right profile
+roots.  The first launch of a project or identity copies the image store
+and may use several GiB.  Development dependencies can also be duplicated.
+Removing a checkout does not remove its volumes.
 
 Botille keeps the current Podman image and the previous version for rollback.  It removes older tracked tags only after checking that their image IDs still match and no running or stopped container uses them.  On the first launch with this feature, Botille can recognize one previous version in the default store.  If several older versions are present, it leaves them alone.
 
 The launcher tries to collect the Nix store on an image change and whenever Podman has less than **30 GiB** free.  Set `BOTILLE_MIN_FREE_GIB` on the host to change the threshold.  Zero disables the low-space trigger.  If another container uses the named store volume, Botille retries on a later launch.  Collection releases older image roots and removes unrooted paths, including some development dependencies.  Later builds may need to download them again.  Nix keeps packages referenced by installed profiles.
 
-To collect now, close the other sessions and run `botille --gc` from a project directory, or `nix run .# -- --gc` from this checkout.  Check for running or stopped containers with `podman ps -a --filter volume=botille-nix`.
+To collect the current project's store, close its other sessions and run
+`botille --gc` from that project.  For a named identity use, for example,
+`botille --identity codex:work --gc`.  Other projects are unaffected.
 
 On macOS, if space is low and the selected rootless VM can write to the Mac's `/private/tmp`, Botille expands the archive there and uses that directory for Podman's temporary files.  The VM still needs room for the installed image and new Nix store paths.
 
@@ -282,7 +377,7 @@ See [DESIGN.md](DESIGN.md) for the full threat model.
 - **`podman load` fails with `copy_file_range: is a directory`**: that image already exists.  The launcher checks its immutable tag before loading.  For manual loading, remove only the tag you intend to reload first.
 - **macOS reports `Required system: aarch64-linux`**: the exact image is missing from the readable caches.  Run `bash ~/git/botille/scripts/mac-build-image.sh ~/git/botille`, then run the import command it prints.  Retry Botille from your project directory.
 - **Old image versions consume space**.  See [Disk usage](#disk-usage) for automatic cleanup, `--gc` and storage settings.
-- **Reset everything** — `podman volume rm botille-home botille-nix` removes all persistent state.
+- **Old volumes**.  Keep `botille-home` and `botille-nix` for rollback.  Check the exact project and identity before removing any named volume.
 
 ## CI image publication
 

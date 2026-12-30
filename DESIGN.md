@@ -61,7 +61,7 @@ It does not schedule builds or prevent simultaneous allocations.
 - Reproducible — fully defined in the Nix flake (`flake.nix` + `nix/` modules)
 
 ### 3. Nix Store Persistence (Copy + Bind Mount)
-- A named Podman volume (`botille-nix`) is mounted at `/var/nix-store`
+- A named Podman volume (`botille-nix-<key>`) is mounted at `/var/nix-store`
 - On first run, the entrypoint copies the image's `/nix` to the volume (`cp --reflink=auto` for instant clones on CoW filesystems), then bind-mounts the volume copy over `/nix`
 - A volume lock serializes initialization and image updates.  A shared Nix GC lock excludes garbage collection until registrations and roots are complete.  Missing paths are copied through temporary directories and renamed into place only after copying finishes.  Image registrations are added to the existing database; user registrations are preserved.
 - The entrypoint registers the customized user database, packages, home-manager activation and startup scripts.  Each version gets a GC root so older containers can keep running during an update.
@@ -71,16 +71,45 @@ It does not schedule builds or prevent simultaneous allocations.
 - Installed profiles persist.  Nix may collect unrooted development dependencies.
 
 ### 4. Home Directory Persistence
-- A named Podman volume (`botille-home`) mounted at `/home/user`
+- A named Podman volume (`botille-home-<key>`) mounted at `/home/user`
 - Codex state and file-based credentials at `/home/user/.codex`
-- The launcher uses the first 16 hex digits of the physical host path's SHA-256 digest and a sanitized basename (at most 48 characters) for the working directory.  It sets both Podman's working directory and `BOTILLE_WORKDIR` to that path.  Different checkouts retain distinct path-based trust and session state while sharing the home volume.
+- The launcher uses the first 16 hex digits of the physical host path's SHA-256 digest and a sanitized basename (at most 48 characters) for the working directory.  It sets both Podman's working directory and `BOTILLE_WORKDIR` to that path.  The hash selects the home and store.  If an identity is selected, the launcher appends the agent and name to this key.  A wrapper can set `volumePrefix` to keep a separate namespace.
 - The entrypoint uses `BOTILLE_WORKDIR` for direnv and Claude onboarding defaults.  Direct image runs fall back to `/work`.
 - Claude config dir at `/home/user/.claude` (set via `CLAUDE_CONFIG_DIR` env var)
 - XDG directories (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`) all under `/home/user`
-- Before the image entrypoint drops mount privileges, the launcher bind-mounts private directories from the container's writable layer at `~/.cache`, `~/tmp` and `~/.codex/tmp`.  This keeps large temporary builds on disk and covers Python and npm caches.  `/tmp` and `/var/tmp` already belong to one container.  Explicit mounts take precedence.  The rest of the home remains shared.
+- Before the image entrypoint drops mount privileges, the launcher bind-mounts private directories from the container's writable layer at `~/.cache`, `~/tmp` and `~/.codex/tmp`.  This keeps large temporary builds on disk and covers Python and npm caches.  `/tmp` and `/var/tmp` already belong to one container.  Explicit mounts take precedence.  The rest of the home persists for this checkout and identity.
 - First run: user authenticates inside the container
 - Subsequent runs: credentials, shell history, and tool configs already present in the volume
 - Volume lives in user's rootless Podman storage (`~/.local/share/containers/`)
+
+#### Named logins
+
+The launcher runs an offline helper with just the selected home and
+identity volumes.  It holds a lock on the home for the duration of the
+session.  It copies one credential into the home, signals readiness and
+waits for the foreground Podman command to exit.  The command keeps its
+original terminal and stdin.  It has no mount of the identity volume.
+The helper reads the credential again, including changes made by atomic
+replacement or logout.  Under a short identity lock it compares the
+stored version with the original before publishing a change.  It then
+removes the working copy.  A different project may use the login at
+the same time.  Concurrent changes can require another login.
+
+Each home has a corresponding Nix volume.  The entrypoint and Nix both
+use absolute paths under `/home/user` for profiles.  Using separate stores
+keeps garbage collection tied to the home that owns those profiles and
+avoids sharing a writable store between projects.  This costs disk space.
+The [managed store proposal](docs/upgrade-plan.md#7-prototype-a-managed-development-store)
+would revisit that tradeoff.
+
+#### Migration
+
+The migration helper mounts the legacy home read-only.  It does not run
+the old shell, Home Manager, a devshell or store maintenance.  The preview
+mounts only existing destinations, also read-only.  Apply creates missing
+volumes and publishes complete files without replacing existing ones.
+See [the migration procedure](README.md#migrating-an-existing-shared-home)
+for selection rules, limits and rollback.
 
 ### 5. Network Isolation (Linux OCI Hooks)
 - Rootless Podman with pasta networking on a custom subnet (10.171.0.0/24) to avoid collisions with common LAN ranges
@@ -185,6 +214,8 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── firewall.nix      → OCI hook: iptables LAN-blocking script
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
 │   ├── launcher.nix      → launcher options and session startup
+│   ├── homes.py         → host coordination for logins and migration
+│   ├── home-state.py    → offline credential exchange and scoped imports
 │   ├── resources.py      → session budgets and live Podman statistics
 │   ├── storage.py        → image loading, retention and collection checks
 │   ├── gc-store.sh       → locked Nix root retirement and collection
@@ -203,8 +234,8 @@ flake.nix                 → thin orchestrator wiring modules together
 3. The launcher checks storage, loads a missing image and runs any due maintenance
 4. Script runs container with:
    - Physical host `$PWD` → `/work/<name>-<hash>` bind mount
-   - `botille-home` volume → `/home/user`
-   - `botille-nix` volume → `/var/nix-store` (bind-mounted over `/nix` by entrypoint)
+   - `botille-home-<key>` volume → `/home/user`
+   - `botille-nix-<key>` volume → `/var/nix-store` (bind-mounted over `/nix` by entrypoint)
    - `--userns=keep-id` to map host UID into container
    - `--network pasta:--map-gw,...` with custom subnet (10.171.0.0/24)
    - Standard input attached (`-i`); a TTY is added (`-t`) when both stdin and stdout are terminals
@@ -220,5 +251,5 @@ flake.nix                 → thin orchestrator wiring modules together
 | Mount             | Source                          | Purpose                              |
 |-------------------|---------------------------------|--------------------------------------|
 | `/work/<name>-<hash>` | bind: physical host `$PWD`              | Project files                        |
-| `/home/user`      | volume: `botille-home`         | Credentials, configs, XDG dirs       |
-| `/nix`            | bind mount from `botille-nix` volume | Nix store (copied from image, persists installs) |
+| `/home/user`      | volume: `botille-home-<key>`         | Credentials, configs, XDG dirs       |
+| `/nix`            | bind mount from `botille-nix-<key>` volume | Nix store (copied from image, persists installs) |

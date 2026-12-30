@@ -165,7 +165,7 @@
             pkgs = hostPkgs;
             inherit container podmanFlags;
             hooksDir = if isDarwin then null else (import ./nix/firewall.nix { inherit pkgs; }).hooksDir;
-            inherit (containerConfig) hostPorts allowLan resourceProfile;
+            inherit (containerConfig) hostPorts allowLan resourceProfile volumePrefix;
           };
 
         in

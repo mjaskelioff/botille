@@ -6,6 +6,7 @@
   hostPorts ? [ ],
   allowLan ? false,
   resourceProfile ? "standard",
+  volumePrefix ? "botille",
   image ? "botille:${container.imageTag}",
 }:
 let
@@ -60,6 +61,8 @@ pkgs.writeShellApplication {
     ''}
     # Monitoring never prepares an image, takes a storage lock or runs GC.
     resources=(${pkgs.python3}/bin/python3 -I ${./resources.py})
+    homes=(${pkgs.python3}/bin/python3 -I ${./homes.py})
+    migration=""
     case "''${1:-}" in
       status|sessions)
         if [ "$#" -ne 1 ]; then
@@ -67,6 +70,10 @@ pkgs.writeShellApplication {
           exit 1
         fi
         exec "''${resources[@]}" "$1"
+        ;;
+      migrate)
+        migration=preview
+        shift
         ;;
     esac
 
@@ -77,6 +84,9 @@ pkgs.writeShellApplication {
     devshell=false
     share_claude=false
     share_memory=false
+    share_instructions=false
+    identity=""
+    identity_words=0
     port_flags=()
     host_ports=(${hostPortsInit})
     volume_flags=()
@@ -85,7 +95,37 @@ pkgs.writeShellApplication {
     profile=${pkgs.lib.escapeShellArg resourceProfile}
     original_count=$#
     while [ $# -gt 0 ]; do
+      if [ -n "$migration" ]; then
+        case "$1" in
+          --apply) migration=apply; shift; continue ;;
+          --identity|--identity=*) ;;
+          *) echo "botille: usage: migrate [--identity AGENT:NAME] [--apply]" >&2; exit 1 ;;
+        esac
+      fi
       case "$1" in
+        --identity|--identity=*)
+          if [ -n "$identity" ]; then
+            echo "botille: select only one identity" >&2
+            exit 1
+          fi
+          if [ "$1" = --identity ]; then
+            identity_words=2
+            shift
+            identity="''${1:-}"
+          else
+            identity_words=1
+            identity="''${1#--identity=}"
+          fi
+          if ! [[ "$identity" =~ ^(codex|claude|gemini|pi):[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ ]]; then
+            echo "botille: expected --identity AGENT:NAME (codex, claude, gemini or pi)" >&2
+            exit 1
+          fi
+          shift
+          ;;
+        --apply)
+          echo "botille: --apply is only valid with migrate" >&2
+          exit 1
+          ;;
         --profile)
           if [ $# -lt 2 ]; then
             echo "botille: --profile requires a name" >&2
@@ -99,8 +139,8 @@ pkgs.writeShellApplication {
           shift
           ;;
         --gc)
-          if [ "$original_count" -ne 1 ]; then
-            echo "botille: --gc must be used on its own" >&2
+          if [ "$#" -ne 1 ] || [ "$original_count" -ne $((1 + identity_words)) ]; then
+            echo "botille: use [--identity AGENT:NAME] --gc on its own" >&2
             exit 1
           fi
           collect=true
@@ -116,6 +156,10 @@ pkgs.writeShellApplication {
           ;;
         --share-claude)
           share_claude=true
+          shift
+          ;;
+        --share-instructions)
+          share_instructions=true
           shift
           ;;
         --share-memory)
@@ -179,6 +223,45 @@ pkgs.writeShellApplication {
       esac
     done
 
+    image=${pkgs.lib.escapeShellArg image}
+    nix_store_path="${container}"
+    prefix=${pkgs.lib.escapeShellArg volumePrefix}
+    key="''${work_hash:0:16}"
+    agent="''${identity%%:*}"
+    login=""
+    if [ -n "$identity" ]; then
+      key="$key-''${identity/:/-}"
+      login="$prefix-identity-''${identity/:/-}"
+    fi
+    project_home="$prefix-home-$key"
+    project_store="$prefix-nix-$key"
+    custom_home=false
+    custom_store=false
+    # Commas separate pasta options within one --network argument.
+    # shellcheck disable=SC2054
+    static_flags=(${staticFlags})
+    mount_specs=("''${static_flags[@]}" "''${volume_flags[@]}")
+    for ((i=0; i+1<''${#mount_specs[@]}; i++)); do
+      if [ "''${mount_specs[i]}" != -v ]; then continue; fi
+      case "''${mount_specs[i+1]}" in
+        *:/home/user|*:/home/user:*) custom_home=true ;;
+        *:/var/nix-store|*:/var/nix-store:*) custom_store=true ;;
+      esac
+    done
+    if [ -n "$identity$migration" ] && { "$custom_home" || "$custom_store"; }; then
+      echo "botille: identity and migration require managed volumes.  Set volumePrefix instead of overriding the home or store." >&2
+      exit 1
+    fi
+    if [ -n "$migration" ]; then
+      exec "''${homes[@]}" "$migration" ${./home-state.py} "$image" "$nix_store_path" \
+        "$prefix-home" "$project_home" "$login" "$agent" "$container_workdir"
+    fi
+    if ! "$custom_home"; then
+      volume_flags+=(-v "$project_home:/home/user")
+    fi
+    if ! "$custom_store"; then
+      volume_flags+=(-v "$project_store:/var/nix-store")
+    fi
     resource_flags=()
     if [ "$collect" != true ]; then
       limits=$("''${resources[@]}" limits "$profile")
@@ -197,15 +280,12 @@ pkgs.writeShellApplication {
         --label "io.botille.profile=$profile" --label "io.botille.cpus=$cpus")
     fi
 
-    image=${pkgs.lib.escapeShellArg image}
-    nix_store_path="${container}"
-
     # Run maintenance before taking over the terminal.  Pass mount overrides
     # so collection always checks the volume this launch will actually use.
     image_entrypoint=$(${pkgs.python3}/bin/python3 -I ${./storage.py} \
       "$image" "$nix_store_path" "${./gc-store.sh}" "${./session-tmp.sh}" "$collect" \
       ${if isDarwin then "darwin" else "linux"} \
-      ${staticFlags} \
+      "''${static_flags[@]}" \
       "''${volume_flags[@]}" </dev/null)
     if [ "$collect" = true ]; then
       exit 0
@@ -293,11 +373,7 @@ pkgs.writeShellApplication {
       devshell_env="-e BOTILLE_DEVSHELL=1"
     fi
 
-    # --share-claude: expose the host's global Claude Code config inside the
-    # container (CLAUDE_CONFIG_DIR=/home/user/.claude).  Global instructions
-    # and skills are read-only; do not use it with an agent-config clone
-    # installed in the container, whose links these mounts would shadow.
-    # --share-memory (implied by --share-claude): mount only the current
+    # --share-memory: mount only the current
     # project's state directory (memory, transcripts) read-write so container
     # sessions persist to the host; safe alongside an agent-config clone.
     # Claude Code keys project state by the working directory with every
@@ -307,8 +383,14 @@ pkgs.writeShellApplication {
     # symlinks, and the container workspace identity above is physical too.
     _host_claude="$HOME/.claude"
     _cfg=/home/user/.claude
-    if [ "$share_claude" = true ]; then
-      share_memory=true
+    if "$share_instructions"; then
+      for name in AGENTS.md skills; do
+        if [ -e "$HOME/.codex/$name" ]; then
+          volume_flags+=(-v "$HOME/.codex/$name:/home/user/.codex/$name:ro")
+        fi
+      done
+    fi
+    if "$share_claude" || "$share_instructions"; then
       if [ -f "$_host_claude/CLAUDE.md" ]; then
         volume_flags+=("-v" "$_host_claude/CLAUDE.md:$_cfg/CLAUDE.md:ro")
       fi
@@ -327,10 +409,14 @@ pkgs.writeShellApplication {
     if [ "''${#container_args[@]}" -eq 0 ]; then
       container_args=(/bin/bash)
     fi
+    runner=(podman)
+    if [ -n "$identity" ]; then
+      runner=("''${homes[@]}" run ${./home-state.py} "$image" "$project_home" "$login" "$agent")
+    fi
     # Podman owns cleanup even when the client loses its connection.
     # shellcheck disable=SC2086
-    exec podman ${hooksFlag} run --rm \
-      ${staticFlags} \
+    exec "''${runner[@]}" ${hooksFlag} run --rm \
+      "''${static_flags[@]}" \
       "''${resource_flags[@]}" \
       "''${tty_flags[@]}" \
       $lan_annotation \
