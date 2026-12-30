@@ -160,8 +160,10 @@ Each home has a corresponding Nix volume.  The entrypoint and Nix both
 use absolute paths under `/home/user` for profiles.  Using separate stores
 keeps garbage collection tied to the home that owns those profiles and
 avoids sharing a writable store between projects.  This costs disk space.
-The [managed store proposal](docs/upgrade-plan.md#7-prototype-a-managed-development-store)
-would revisit that tradeoff.
+The [managed store experiment](docs/managed-store.md) removed the client's
+startup mount privilege but used the same space.  A daemon that saw only
+the profile directory collected a package still linked from the home.
+We kept the current store.
 
 #### Migration
 

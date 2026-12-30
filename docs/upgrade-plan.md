@@ -93,3 +93,6 @@ updates, rollback, collection and nested sandboxes work on both platforms.
 Compare disk usage and startup time.  Keep the existing store if the
 prototype cannot simplify startup and reduce privileges without losing
 those behaviours.
+
+**Decision**.  Keep the existing store.  In the [offline experiment](managed-store.md),
+collection through the daemon broke a link that the current store preserved.
