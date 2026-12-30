@@ -40,20 +40,24 @@
     inputs:
     let
       cacheData = import ./nix/caches.nix;
+      variants = builtins.fromJSON (builtins.readFile ./nix/variants.json);
+      linuxSystem = system: { "aarch64-darwin" = "aarch64-linux"; }.${system} or system;
 
       # Core builder - wraps all per-system derivations so that both
       # apps.default and lib.mkApp share the same logic.
       mkBotille =
         {
           system,
+          variant ? "full",
           extraHomeManagerModules ? [ ],
           extraContainerModules ? [ ],
         }:
+        assert builtins.elem variant variants;
         let
           # The container image and everything inside it are Linux
           # derivations.  On Darwin they are built for the matching Linux
           # architecture and run inside the podman machine VM.
-          containerSystem = { "aarch64-darwin" = "aarch64-linux"; }.${system} or system;
+          containerSystem = linuxSystem system;
 
           pkgs = import inputs.nixpkgs {
             system = containerSystem;
@@ -84,7 +88,7 @@
           podmanFlags = renderPodmanFlags containerConfig;
 
           containerPackages = import ./nix/packages.nix {
-            inherit pkgs;
+            inherit pkgs variant;
             llmAgentsPkgs = inputs.llm-agents.packages.${containerSystem};
             homeManagerPkg = inputs.home-manager.packages.${containerSystem}.home-manager;
             serenaPkg = inputs.serena.packages.${containerSystem}.default;
@@ -158,7 +162,7 @@
 
           launcher = import ./nix/launcher.nix {
             pkgs = hostPkgs;
-            inherit container podmanFlags;
+            inherit container podmanFlags variant;
             networkConfig = {
               inherit (containerConfig)
                 networkPolicy
@@ -219,18 +223,20 @@
         let
           built = mkBotille { inherit system; };
           inherit (built) hostPkgs container launcher;
+          inherit (hostPkgs) lib;
+          images = lib.genAttrs variants (variant: mkBotille { inherit system variant; });
           tests = import ./nix/tests.nix {
             pkgs = hostPkgs;
             inherit launcher;
           };
         in
         {
-          packages = {
+          packages = lib.mapAttrs' (name: value: lib.nameValuePair "container-${name}" value.container) images // {
             inherit container;
             default = container;
           };
 
-          apps.default = built.app;
+          apps = lib.mapAttrs (_: value: value.app) images // { default = built.app; };
 
           checks = {
             inherit (tests) launcher-args;
@@ -262,7 +268,7 @@
       # flakes.  Keep mkApp as the compatible app-only interface.
       # See README.md for a wrapper that also supports the macOS builder.
       flake.lib = {
-        inherit mkBotille;
+        inherit mkBotille variants;
         mkApp = args: (mkBotille args).app;
       };
     };

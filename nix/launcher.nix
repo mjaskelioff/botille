@@ -1,6 +1,7 @@
 {
   pkgs,
   container,
+  variant ? "full",
   podmanFlags,
   networkConfig,
   linuxTools ? [
@@ -405,9 +406,13 @@ pkgs.writeShellApplication {
     fi
 
     echo "botille: starting container ($workspace, $profile_summary)" >&2
-    if [ "''${#container_args[@]}" -eq 0 ]; then
-      container_args=(/bin/bash)
-    fi
+    ${if variant == "full" then ''
+      if [ "''${#container_args[@]}" -eq 0 ]; then
+        container_args=(/bin/bash)
+      fi
+    '' else ''
+      container_args=(${pkgs.lib.escapeShellArg variant} "''${container_args[@]}")
+    ''}
     runner=(podman)
     startup_dir=$container_workdir
     if [ "$workspace" != direct ]; then

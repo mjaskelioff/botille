@@ -1,0 +1,91 @@
+name: Publish images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-images]')
+    runs-on: ubuntu-24.04
+    outputs:
+      variants: ${{ steps.list.outputs.variants }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "variants=$(jq -c . nix/variants.json)" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        system: [x86_64-linux, aarch64-linux]
+        variant: ${{ fromJSON(needs.prepare.outputs.variants) }}
+    runs-on: ${{ matrix.system == 'x86_64-linux' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - name: Install registry tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y podman skopeo
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build, test, publish and restart by digest
+        env:
+          SYSTEM: ${{ matrix.system }}
+          VARIANT: ${{ matrix.variant }}
+        run: python3 scripts/publish-images.py publish "$SYSTEM" "$VARIANT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.system }}-${{ matrix.variant }}
+          path: results/*.json
+          if-no-files-found: error
+
+  release:
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: results
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish indexes and verify both architectures
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y skopeo
+          python3 scripts/publish-images.py assemble
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-release
+          path: |
+            images.json
+            measurements.json
+          if-no-files-found: error

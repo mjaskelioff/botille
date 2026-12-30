@@ -11,6 +11,17 @@
 set -euo pipefail
 
 flake=${1:-.}
+variant=${2:-full}
+package=container
+root=botille-last-export
+if [[ "$variant" != full ]]; then
+  if ! [[ "$variant" =~ ^[a-z][a-z0-9-]*$ ]]; then
+    echo "botille: invalid image variant" >&2
+    exit 1
+  fi
+  package="container-$variant"
+  root="$root-$variant"
+fi
 budget=${BOTILLE_BUILD_CACHE_GIB:-10}
 if ! [[ "$budget" =~ ^[0-9]{1,6}$ ]]; then
   echo "botille: BOTILLE_BUILD_CACHE_GIB must be a nonnegative integer" >&2
@@ -28,8 +39,8 @@ cache_dir=$PWD/.botille-image-cache
 mkdir -p "$cache_dir"
 
 echo "botille: instantiating image derivation" >&2
-drv=$(nix eval --raw "$flake#packages.$linux_system.container.drvPath")
-out=$(nix eval --raw "$flake#packages.$linux_system.container.outPath")
+drv=$(nix eval --raw "$flake#packages.$linux_system.$package.drvPath")
+out=$(nix eval --raw "$flake#packages.$linux_system.$package.outPath")
 
 if nix path-info "$out" >/dev/null 2>&1; then
   echo "botille: $out is already in the host store — nothing to do" >&2
@@ -61,14 +72,14 @@ podman run --rm --name botille-image-builder --security-opt=label=disable \
 
     # Keep the exported archive available for local image tests.  Nix also
     # protects the builder profile and any other rooted paths.
-    ln -sfn "$2" /nix/var/nix/gcroots/botille-last-export
+    ln -sfn "$2" "/nix/var/nix/gcroots/$6"
     limit=$((10#$5 * 1024 * 1024 * 1024))
     read -r used _ < <(du -s -B1 /nix/store)
     if (( used > limit )); then
       echo "botille: trimming the image builder cache to $5 GiB" >&2
       nix-store --gc --quiet --max-freed "$((used - limit))"
     fi
-  ' botille-builder "$drv" "$out" "$substituters" "$trusted_keys" "$budget"
+  ' botille-builder "$drv" "$out" "$substituters" "$trusted_keys" "$budget" "$root"
 
 echo
 echo "botille: image built: $out"
