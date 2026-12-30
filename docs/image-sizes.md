@@ -17,6 +17,30 @@ added.  These measurements use the images defined at
 | opencode | 722 | 54% | 2.21 | 8.80 | 40.30 | 0.20 |
 | pi | 646 | 59% | 2.06 | 4.58 | 31.58 | 0.30 |
 
+## AMD64 under QEMU
+
+The same VM loaded the AMD64 archives and ran the guest executables
+under QEMU.  The archive and image sizes apply to the AMD64 artifacts.
+The restart timings include emulation overhead.
+
+QEMU failed to install Nix's build-time seccomp filter during Home
+Manager activation.  The offline test containers used
+`NIX_CONFIG=filter-syscalls = false`.  Pi's Bun runtime also failed
+to allocate memory until the emulator used
+`QEMU_GUEST_BASE=0x800000000000`.  The later tests used this guest
+address setting too.  Both overrides were confined to the test
+containers.  Native AMD64 testing remains a separate check.
+
+| Image | Archive (MB) | Saving | Image (GB) | Peak (GB) | Cold (s) | Warm (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| full | 1,600 | baseline | 4.64 | 14.60 | 61.96 | 0.89 |
+| claude | 905 | 43% | 2.60 | 8.94 | 33.96 | 1.06 |
+| codex | 804 | 50% | 2.43 | 2.95 | 38.69 | 0.98 |
+| gemini | 718 | 55% | 2.54 | 8.96 | 41.68 | 20.64 |
+| copilot | 784 | 51% | 2.24 | 8.67 | 28.66 | 1.99 |
+| opencode | 741 | 54% | 2.14 | 9.77 | 47.83 | 2.11 |
+| pi | 663 | 59% | 1.99 | 6.46 | 39.01 | 4.18 |
+
 ## How to read the results
 
 These are single observations from rootless Podman 6.2.1 in a Linux VM
@@ -33,7 +57,8 @@ image and those volumes after measuring the restart.
 - **Peak** is the largest observed drop in free space on the VM storage
   filesystem during import, sampled every 100 ms.  The archive was staged
   on the Mac beforehand.  Other builds shared the VM filesystem and could
-  affect this figure.  It is an estimate, not a minimum disk requirement.
+  affect this figure.  Allow extra space for background activity and
+  project volumes.
 - **Cold** times `podman load` of the compressed archive from the shared
   directory.  It excludes the Nix build, network transfer and activation.
 - **Warm** times the second offline `podman run` through the normal
