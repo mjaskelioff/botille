@@ -140,6 +140,9 @@ in
           output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
           assert output == "piped-input"
 
+      with subtest("concurrent resource profiles and live statistics"):
+          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-sessions.py} ${pkgs.lib.getExe launcher}")})
+
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'
           launch(shlex.join(["bash", "-euc", f'for d in {dirs}; do touch "$d/scratch-marker"; done']))

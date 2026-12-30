@@ -28,11 +28,31 @@ Run AI coding agents (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Op
 
 ## Core Components
 
+The [upgrade plan](docs/upgrade-plan.md) describes the changes and the
+checks for each stage.
+
 ### 1. Nix Flake App (default)
 - A shell script wrapped as a Nix app (`writeShellApplication`)
 - Container image path is baked in at Nix evaluation time (no runtime `nix build`)
 - Uses dockerTools’ immutable image tag and queries the selected Podman backend before loading.  No host marker is trusted after image pruning, connection changes, or VM resets.
 - Runs the container with mounts and drops user into an interactive shell
+
+#### Session resources
+
+The launcher resolves `--profile` against the wrapper's `resourceProfile`.
+For limited sessions, `resources.py` reads the selected backend's CPU
+count, RAM and cgroup controllers.  Podman sets the limits at creation.
+The session script checks `memory.max` and `cpu.max` before the image
+entrypoint runs.  It also supplies Nix build defaults through `NIX_CONFIG`.
+Changing the profile does not change the image or an existing session.
+
+Only interactive and scripted sessions carry `io.botille.session=true`.
+Labels record the workspace basename with its path hash, profile and
+effective CPU and memory budgets.  The monitor joins a filtered list of
+running containers with one Podman statistics sample.  It does not read
+project files, use a separate session registry or start maintenance.
+The aggregate warning compares configured limits with host capacity.
+It does not schedule builds or prevent simultaneous allocations.
 
 ### 2. Container Image (Nix-built)
 - Built with `pkgs.dockerTools.buildLayeredImage`
@@ -165,6 +185,7 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── firewall.nix      → OCI hook: iptables LAN-blocking script
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
 │   ├── launcher.nix      → launcher options and session startup
+│   ├── resources.py      → session budgets and live Podman statistics
 │   ├── storage.py        → image loading, retention and collection checks
 │   ├── gc-store.sh       → locked Nix root retirement and collection
 │   ├── session-tmp.sh    → disposable home directory mounts

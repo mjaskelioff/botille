@@ -7,6 +7,7 @@ Run coding agents inside a rootless Podman container.  Linux blocks LAN access b
 ## 📋 Prerequisites
 
 - [Nix](https://nixos.org/) (with flakes enabled)
+- Resource profiles require cgroup v2 with CPU and memory controllers available to rootless Podman.  Use `--profile unlimited` to run without Botille limits.
 - Rootless Podman host support — on Linux the Podman binary itself is provided by Nix, but your host must support rootless containers (user namespaces enabled, `/etc/subuid` + `/etc/subgid` configured). On NixOS, `virtualisation.podman.enable = true` handles this.
 - Supported platforms: `x86_64-linux`, `aarch64-linux`; `aarch64-darwin` with limitations (see [macOS](#-macos))
 
@@ -69,7 +70,46 @@ The flake reads the `mjaskelioff-botille` cache and upstream binary caches when 
 alias botille="nix run 'github:mjaskelioff/botille' --"
 ```
 
-Then: `botille`, `botille claude`, `botille codex`, `botille --host-port 8080`, `botille --allow-lan`, `botille --devshell claude`, `botille --port 3000 opencode`, `botille --share-claude claude`, `botille --share-memory claude`.
+### Resource profiles and monitoring
+
+Choose a profile before the command.  A profile after the command belongs
+to the agent.
+
+| Profile | Maximum RAM | Maximum CPUs | Typical use |
+|---|---:|---:|---|
+| `review` | 2 GiB | 2 | Reading code and small edits |
+| `standard` (default) | 6 GiB | 4 | Everyday development |
+| `heavy` | 12 GiB | 8 | Large builds and proof checking |
+| `unlimited` | Backend default | Backend default | Supply your own limits or use an older backend |
+
+```sh
+botille --profile review codex
+botille --profile heavy --devshell claude
+botille --profile=standard codex --profile my-codex-profile
+botille status
+botille sessions
+```
+
+The launcher caps each session at seven eighths of the Podman host's
+total RAM and at the host's CPU count if either is lower than the profile
+limit.  On macOS these are the Linux VM's resources.  It prints the limits
+on stderr and checks them inside the container before starting the command.
+Limited profiles configure Nix to build one derivation at a time with the
+session's CPU count per build.  Explicit `NIX_CONFIG` settings take
+precedence.  The `review` profile still mounts the project read-write.
+
+`botille status` shows backend capacity, free storage and running sessions.
+`botille sessions` shows just the table.  The CPU columns show the quota
+and usage.  The memory column shows usage and the limit reported by Podman.
+Both commands use the selected Podman connection and list sessions started
+by launchers with monitoring support.  Use `botille -- status` to run a
+program named `status` in the container.
+
+Limits are per session.  They do not reserve memory.  `status` warns if
+the combined Botille ceilings exceed seven eighths of RAM.  Unrestricted
+sessions, older launchers and unrelated processes can also consume RAM.
+If concurrent builds approach capacity, reduce their parallelism or use
+a smaller profile for the next session.
 
 ### Sharing your host Claude config
 
@@ -138,6 +178,7 @@ The following wrapper exposes apps and images for each supported platform, inclu
         ];
         extraContainerModules = [
           ({ lib, ... }: {
+              resourceProfile = "standard";
             ports = [ "127.0.0.1:3000:3000" ];
             environment.MY_VAR = "hello";
             dns = lib.mkForce [ "8.8.8.8" ];
@@ -158,6 +199,11 @@ The following wrapper exposes apps and images for each supported platform, inclu
 Then run `nix run .`.  On macOS, first run `/path/to/botille/scripts/mac-build-image.sh .` from the wrapper directory and import the built image as directed by the script.
 
 Modules merge with standard NixOS semantics: lists concatenate, and attribute sets merge by key.  Use `lib.mkForce` to replace defaults.  Modules that use `lib` must receive it as an argument, as the example does.  Runtime CLI flags (`-v`, `-p`) append after declarative settings.
+
+Set `resourceProfile` to choose a wrapper default.  Wrappers that already
+set Podman memory or CPU quotas in `extraOptions` default to `unlimited`
+so their limits remain in effect.  Avoid combining manual limits with a
+limited profile.  A launcher `--profile` overrides the wrapper's choice.
 
 Custom images usually need a build.  Linux can build them directly; macOS uses the Podman VM or a Linux builder.
 

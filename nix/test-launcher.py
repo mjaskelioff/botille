@@ -67,7 +67,14 @@ def podman():
     record = {"args": args, "hooks": hooks}
     image = Path(os.environ["TEST_PODMAN_IMAGE"])
     status = 0
-    if args[0] == "info":
+    if args == ["info", "--format=json"]:
+        print(json.dumps({
+            "host": {"memTotal": int(os.environ.get("TEST_RAM_GIB", 32)) * 1024**3,
+                     "cpus": int(os.environ.get("TEST_CPUS", 8)), "cgroupVersion": "v2",
+                     "cgroupControllers": os.environ.get("TEST_CONTROLLERS", "cpu memory").split()},
+            "store": {"graphRootAllocated": 100 * 1024**3, "graphRootUsed": 10 * 1024**3},
+        }))
+    elif args[0] == "info":
         print(100 * 1024**3, int(os.environ.get("TEST_USED_GIB", 1)) * 1024**3, "/store")
     elif args[:3] == ["system", "connection", "list"]:
         print("test-machine")
@@ -88,6 +95,15 @@ def podman():
     elif args[0] == "inspect":
         assert args[-1] == "collector"
         print("test-store")
+    elif args[0] == "stats":
+        assert args[1:3] == ["--no-stream", "--format"]
+        assert args[4:] == ["a" * 64, "b" * 64]
+        print("a" * 12, "12.34 40MiB / 2GiB")
+        # Simulate a session that exited between the two queries.
+        status = 1
+    elif args[0] == "ps" and "--format=json" in args:
+        assert args[1:] == ["--no-trunc", "--filter", "label=io.botille.session=true", "--format=json"]
+        print(os.environ.get("TEST_SESSIONS", "[]"))
     elif args[0] == "ps":
         if args[-1].startswith("ancestor="):
             assert args[1:-1] == ["-aq", "--filter"]
@@ -162,16 +178,46 @@ def check(launcher, mock_bin, platform):
         def command(args):
             return args[args.index(ENTRYPOINT) + 1:]
 
+        # These commands must work on an empty backend without touching the
+        # project, loading an image or running maintenance.
+        for action in ("status", "sessions"):
+            log.write_text("")
+            result = subprocess.run([launcher, action], cwd=first, env=env, text=True,
+                                    capture_output=True, check=True)
+            assert "No running Botille sessions." in result.stdout
+            assert ("90.0 GiB storage free" in result.stdout) == (action == "status")
+            calls = [json.loads(line)["args"][0] for line in log.read_text().splitlines()]
+            assert all(c in ("machine", "info", "ps") for c in calls), calls
+            assert not (root / "state").exists()
+        sessions = [{"Id": key * 64, "Image": "botille:first",
+                     "Labels": {"io.botille.project": "project-" + key,
+                                "io.botille.memory-mib": "2048",
+                                "io.botille.profile": "review", "io.botille.cpus": "2"}}
+                    for key in "ab"]
+        result = subprocess.run([launcher, "status"], cwd=first, text=True, capture_output=True,
+                                env=dict(env, TEST_SESSIONS=json.dumps(sessions)), check=True)
+        for field in ("32.0 GiB RAM", "project-a", "project-b", "review", "12.3%",
+                      "40MiB / 2GiB", "botille:first"):
+            assert field in result.stdout, result
+        assert "unavailable" in result.stderr
+        crowded = subprocess.check_output([launcher, "status"], cwd=first, text=True,
+            env=dict(env, TEST_RAM_GIB="4", TEST_SESSIONS=json.dumps(sessions)))
+        assert "combined session limits (4.0 GiB)" in crowded and "3.5 GiB budget" in crowded
+
         call, records = run(first, "codex", "-p", "review", stdin="a piped prompt\n")
         assert [r["args"][0] for r in records] == [
             "image", "load", "image", "image", "inspect", "ps", "run", "run"]
         assert records[-2]["reply"] == "collect"
+        assert "--label" not in records[-2]["args"]
         args = call["args"]
         assert value(args, "--entrypoint") == "/bin/bash"
         workdir = value(args, "-w")
         assert re.fullmatch(r"/work/same-name-[0-9a-f]{16}", workdir), workdir
         assert f"{first.resolve()}:{workdir}" in args
         assert f"BOTILLE_WORKDIR={workdir}" in args
+        assert f"io.botille.project={Path(workdir).name}" in args
+        assert "io.botille.session=true" in args and "io.botille.profile=standard" in args
+        assert "--memory=6144m" in args and "--cpus=4" in args
         assert command(args) == ["codex", "-p", "review"]
         assert call["stdin"] == "a piped prompt\n"
         assert "-i" in args and "-t" not in args
@@ -183,6 +229,30 @@ def check(launcher, mock_bin, platform):
         assert "--cidfile" not in call["args"]
         call, _ = run(first, "--", "--gc")
         assert command(call["args"]) == ["--gc"]
+        for action in ("status", "sessions", "--profile"):
+            call, _ = run(first, "--", action)
+            assert command(call["args"]) == [action]
+        for flags, overrides, memory, cpus in [
+                (["--profile", "review"], {}, 2048, 2),
+                (["--profile=heavy"], {}, 12288, 8),
+                (["--profile", "heavy"], {"TEST_RAM_GIB": "4", "TEST_CPUS": "3"}, 3584, 3)]:
+            call, _ = run(first, *flags, "codex", "--profile", "own", env_extra=overrides)
+            args = call["args"]
+            assert command(args) == ["codex", "--profile", "own"]
+            assert f"--memory={memory}m" in args and f"BOTILLE_MEMORY_MIB={memory}" in args
+            assert f"--cpus={cpus}" in args and f"BOTILLE_CPUS={cpus}" in args
+            assert f"io.botille.cpus={cpus}" in args
+            assert f"io.botille.memory-mib={memory}" in args
+        call, _ = run(first, "--profile=unlimited", "true", env_extra={"TEST_CONTROLLERS": ""})
+        assert "io.botille.profile=unlimited" in call["args"]
+        assert not any(a.startswith(("--cpus=", "--memory=", "BOTILLE_CPUS=", "BOTILLE_MEMORY_MIB="))
+                       for a in call["args"])
+        log.write_text("")
+        result = subprocess.run([launcher, "true"], cwd=first, input="", text=True,
+                                capture_output=True, env=dict(env, TEST_CONTROLLERS="memory"))
+        assert result.returncode and "cgroup v2" in result.stderr
+        assert all(json.loads(line)["args"][0] in ("machine", "info")
+                   for line in log.read_text().splitlines())
         for users, reply in [("collector", "collect"), ("collector\nother", "cancel"),
                              ("", "cancel"), ("other", "cancel")]:
             log.write_text("")
@@ -292,7 +362,9 @@ def check(launcher, mock_bin, platform):
         # A cold image marker makes sure a bad flag fails before any podman
         # call: the image must not be removed and reloaded over a typo.
         cold = dict(env, XDG_STATE_HOME=str(root / "cold-state"))
-        for args in [["--port"], ["--volume"], ["--host-port", "invalid"],
+        for args in [["--port"], ["--volume"], ["--host-port", "invalid"], ["--profile"],
+                     ["--profile="], ["--profile", "invalid"], ["status", "codex"],
+                     ["--profile", "review", "--gc"],
                      ["--gc", "true"], ["-v", "data:/tmp", "--gc"]]:
             log.write_text("")
             result = subprocess.run([launcher, *args], cwd=first, env=cold,

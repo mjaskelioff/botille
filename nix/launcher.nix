@@ -5,6 +5,7 @@
   podmanFlags,
   hostPorts ? [ ],
   allowLan ? false,
+  resourceProfile ? "standard",
   image ? "botille:${container.imageTag}",
 }:
 let
@@ -57,6 +58,18 @@ pkgs.writeShellApplication {
           ;;
       esac
     ''}
+    # Monitoring never prepares an image, takes a storage lock or runs GC.
+    resources=(${pkgs.python3}/bin/python3 -I ${./resources.py})
+    case "''${1:-}" in
+      status|sessions)
+        if [ "$#" -ne 1 ]; then
+          echo "botille: $1 must be used on its own" >&2
+          exit 1
+        fi
+        exec "''${resources[@]}" "$1"
+        ;;
+    esac
+
     # Runtime flags — these layer on top of the declarative config.
     # Parse before loading the image so a bad flag fails fast, without
     # first removing and reloading the image.
@@ -69,9 +82,22 @@ pkgs.writeShellApplication {
     volume_flags=()
     container_args=()
     collect=false
+    profile=${pkgs.lib.escapeShellArg resourceProfile}
     original_count=$#
     while [ $# -gt 0 ]; do
       case "$1" in
+        --profile)
+          if [ $# -lt 2 ]; then
+            echo "botille: --profile requires a name" >&2
+            exit 1
+          fi
+          profile=$2
+          shift 2
+          ;;
+        --profile=*)
+          profile="''${1#--profile=}"
+          shift
+          ;;
         --gc)
           if [ "$original_count" -ne 1 ]; then
             echo "botille: --gc must be used on its own" >&2
@@ -152,6 +178,24 @@ pkgs.writeShellApplication {
           ;;
       esac
     done
+
+    resource_flags=()
+    if [ "$collect" != true ]; then
+      limits=$("''${resources[@]}" limits "$profile")
+      read -r memory cpus <<< "$limits"
+      if [ "$memory" -gt 0 ]; then
+        profile_summary="$profile, $memory MiB, $cpus CPUs"
+        resource_flags+=("--memory=''${memory}m" "--cpus=$cpus"
+          -e "BOTILLE_MEMORY_MIB=$memory" -e "BOTILLE_CPUS=$cpus")
+      else
+        profile_summary="no Botille limits"
+        cpus=-
+      fi
+      resource_flags+=(--label io.botille.session=true
+        --label "io.botille.project=''${container_workdir##*/}"
+        --label "io.botille.memory-mib=$memory"
+        --label "io.botille.profile=$profile" --label "io.botille.cpus=$cpus")
+    fi
 
     image=${pkgs.lib.escapeShellArg image}
     nix_store_path="${container}"
@@ -279,7 +323,7 @@ pkgs.writeShellApplication {
       volume_flags+=("-v" "$_proj:$_cfg/projects/$_container_proj")
     fi
 
-    echo "botille: starting container" >&2
+    echo "botille: starting container ($profile_summary)" >&2
     if [ "''${#container_args[@]}" -eq 0 ]; then
       container_args=(/bin/bash)
     fi
@@ -287,6 +331,7 @@ pkgs.writeShellApplication {
     # shellcheck disable=SC2086
     exec podman ${hooksFlag} run --rm \
       ${staticFlags} \
+      "''${resource_flags[@]}" \
       "''${tty_flags[@]}" \
       $lan_annotation \
       $host_port_annotation \

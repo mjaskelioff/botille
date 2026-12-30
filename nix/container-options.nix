@@ -10,6 +10,29 @@ let
 in
 {
   options = {
+    resourceProfile = mkOption {
+      type = types.enum [
+        "review"
+        "standard"
+        "heavy"
+        "unlimited"
+      ];
+      # Preserve wrappers that already budget resources with Podman flags.
+      default =
+        if lib.any (
+          flag: builtins.match "(--(memory|cpus|cpu-quota|cpu-period)([= ].*)?|-m.*)" flag != null
+        ) config.extraOptions then
+          "unlimited"
+        else
+          "standard";
+      description = ''
+        Session memory and CPU budget.  Set to unlimited to delegate resource
+        limits to the backend or to extraOptions.  The standard profile is
+        the default unless extraOptions already sets memory or CPU limits.
+        The launcher accepts a per-session override with --profile.
+      '';
+    };
+
     devshell = mkOption {
       type = types.bool;
       default = false;
