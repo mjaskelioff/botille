@@ -27,7 +27,7 @@ def helper(script, image, action, agent, workdir, volumes):
 
 
 def migrate(action, script, image, archive, legacy, project, login, agent, workdir,
-            storage, architecture):
+            ensure_registry, architecture):
     if not exists("volume", legacy):
         raise RuntimeError(f"legacy volume {legacy} does not exist")
     apply = action == "apply"
@@ -41,7 +41,7 @@ def migrate(action, script, image, archive, legacy, project, login, agent, workd
         elif exists("volume", volume):
             volumes.append(f"{volume}:{mount}:ro")
     if not archive:
-        runpy.run_path(storage)["ensure_registry"](image, architecture, exists("image", image))
+        ensure_registry(image, architecture, exists("image", image))
     elif not exists("image", image):
         with open(archive, "rb") as source:
             subprocess.run(["podman", "load"], stdin=source, stdout=sys.stderr, check=True)
@@ -83,7 +83,7 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "run":
             sys.exit(run(*sys.argv[2:]))
-        migrate(*sys.argv[1:])
+        migrate(*sys.argv[1:-2], runpy.run_path(sys.argv[-2])["ensure_registry"], sys.argv[-1])
     except subprocess.CalledProcessError:
         sys.exit("botille: migration failed")
     except (OSError, RuntimeError) as error:

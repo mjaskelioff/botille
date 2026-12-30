@@ -19,11 +19,12 @@ NIX_HASH = r"[0-9a-df-np-sv-z]{32}"
 
 
 def query(*args):
-    return subprocess.check_output(["podman", *args], text=True).strip()
+    return subprocess.check_output(["podman", *args], stdin=subprocess.DEVNULL, text=True).strip()
 
 
 def exists(image):
-    status = subprocess.run(["podman", "image", "exists", image]).returncode
+    status = subprocess.run(["podman", "image", "exists", image],
+                            stdin=subprocess.DEVNULL).returncode
     if status not in (0, 1):
         raise RuntimeError(f"cannot check image {image}")
     return status == 0
@@ -128,7 +129,7 @@ def stage_on_mac(archive, free):
         # write access, before spending time expanding a multi-GB archive.
         ssh = ["podman", "machine", "ssh", machine]
         probe = Path(folder, "shared")
-        check = subprocess.run([*ssh, f"touch {probe}"])
+        check = subprocess.run([*ssh, f"touch {probe}"], stdin=subprocess.DEVNULL)
         if check.returncode or not probe.is_file():
             return False
         print("botille: staging the image on the Mac", file=sys.stderr)
@@ -136,7 +137,7 @@ def stage_on_mac(archive, free):
         with tar.open("wb") as output:
             expand(archive, free, output)
         subprocess.run([*ssh, f"cd {folder} && TMPDIR={folder} podman load --input {tar}"],
-                       check=True, stdout=sys.stderr)
+                       check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
         return True
 
 
@@ -228,7 +229,7 @@ def prune(current, history):
                 continue
             if len(keep) >= 2 and not query("ps", "-aq", "--filter", f"ancestor={old['id']}"):
                 subprocess.run(["podman", "image", "rm", "--no-prune", tag],
-                               stdout=sys.stderr, check=True)
+                               stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
                 continue
         except (RuntimeError, subprocess.CalledProcessError) as error:
             print(f"botille: keeping {tag} after a failed cleanup check: {error}", file=sys.stderr)

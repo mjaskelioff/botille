@@ -21,8 +21,7 @@ def budget_mib(host):
 
 def limits(profile):
     if profile == "unlimited":
-        print("0 0")
-        return
+        return 0, 0
     if profile not in PROFILES:
         raise ValueError("expected --profile review, standard, heavy or unlimited")
     gib, cpus = PROFILES[profile]
@@ -35,7 +34,7 @@ def limits(profile):
     cpus = min(cpus, host["cpus"])
     if memory <= 0 or cpus <= 0:
         raise RuntimeError("invalid Podman host capacity")
-    print(memory, cpus)
+    return memory, cpus
 
 
 def usage(ids):
@@ -89,7 +88,7 @@ def report(summary):
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "limits":
-            limits(sys.argv[2])
+            print(*limits(sys.argv[2]))
         else:
             report(sys.argv[1] == "status")
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:

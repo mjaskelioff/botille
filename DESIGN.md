@@ -49,6 +49,28 @@ architecture and repository digest locally.  It starts containers with
 `--pull=never`.  Migration helpers use the same digest checks.
 Monitoring never prepares an image.
 
+#### Host launcher
+
+`nix/launcher.nix` packages a Python entrypoint with the flake's
+configuration and host modules.  Python runs in isolated mode and
+imports the modules from the Nix store.  Neither the project directory
+nor `PYTHONPATH` supplies launcher code.  Declarative Podman options
+are a list of literal arguments.  Runtime options append to the list.
+The first command word or an explicit `--` ends option parsing.
+
+`launcher.py` calls the policy, resource and storage modules directly.
+It hands the terminal to Podman using `exec` for ordinary offline and
+unrestricted sessions.  If a network namespace, login exchange or
+workspace copy needs cleanup, the launcher waits for the foreground
+client while the helper is alive.  Setup diagnostics go to standard
+error so a command can write machine-readable output.
+
+The `launcher-args` check retains `launcher-shell.nix` as a test reference.
+It compares Podman calls, terminal allocation, input, exit status,
+signals and maintenance decisions on fresh recording backends for
+both host platforms.  Only the temporary collector file name is
+normalized.  The reference launcher is outside the app's closure.
+
 #### Workspace selection
 
 The [workspace modes](README.md#workspace-modes) keep the same container
@@ -234,7 +256,8 @@ nix run 'github:mjaskelioff/botille' -- -p 8080:3000 -p 9090:9090
 
 On Darwin the flake builds the same Linux image for the matching architecture (`aarch64-darwin` → `aarch64-linux`); only the launcher is a native Darwin derivation.  Containers run inside the `podman machine` VM, driven by the host's own Podman client (the client must match the machine's server version, so Nix does not provide it on macOS).
 
-Differences from Linux, all confined to `flake.nix` (host/container package set split) and `nix/launcher.nix`:
+The flake selects the host tools and Linux image separately.  The
+launcher also accounts for the Podman machine on macOS.
 
 - Filtered networking uses the selected rootless Podman machine's Linux tools.  The host forwards no Nix store binaries to the VM.
 - The launcher checks for a running podman machine and warns when `$PWD` is outside the VM's shared directories (`/Users`, `/private`, `/tmp`, `/var/folders`, `/Volumes`).
@@ -266,7 +289,9 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── entrypoint.nix    → builds entrypoint via replaceVarsWith
 │   ├── network.py        → policy validation and Linux namespace setup
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
-│   ├── launcher.nix      → launcher options and session startup
+│   ├── launcher.nix      → host program and configuration
+│   ├── launcher.py       → option parsing and session startup
+│   ├── launcher-shell.nix → shell reference for comparison tests
 │   ├── isolated.py       → workspace lifetime and patch publication
 │   ├── snapshot.py       → offline Git snapshot and comparison
 │   ├── protected-session.sh → read-only mount check and trust reset
@@ -278,7 +303,7 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── session-tmp.sh    → disposable home directory mounts
 │   └── tests.nix         → NixOS VM tests for AI tool smoke checks
 ├── packages.container    → OCI image
-├── apps.default          → launcher shell script
+├── apps.default          → Python launcher for the full image
 ├── checks                → statix, deadnix, launcher-args, store-lifecycle (Linux), ai-tools (NixOS VM test)
 └── formatter             → nixfmt
 ```
@@ -286,7 +311,7 @@ flake.nix                 → thin orchestrator wiring modules together
 ## Execution flow for direct editing
 
 1. User runs `nix run 'github:mjaskelioff/botille'`
-2. Nix builds the launcher script (which depends on the container image, so both are built/cached)
+2. Nix builds the launcher and supplies the archive for the default app
 3. The launcher checks storage, loads a missing image and runs any due maintenance
 4. The launcher prepares the selected network and starts the container with the following settings
    - Physical host `$PWD` → `/work/<name>-<hash>` bind mount

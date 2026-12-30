@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -95,7 +97,13 @@ def podman():
             record["reply"] = sys.stdin.readline().strip()
             status = 0 if record["reply"] == "collect" else 75
         else:
-            record["stdin"] = sys.stdin.read() if "-i" in args else ""
+            record["tty"] = [os.isatty(0), os.isatty(1)]
+            record["stdin"] = sys.stdin.read() if "-i" in args and not os.isatty(0) else ""
+            if os.getenv("TEST_WAIT_FOR_SIGNAL"):
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                print("ready", flush=True)
+                signal.pause()
+            status = int(os.getenv("TEST_EXIT_STATUS", 0))
             print('{"ok":true}')
     elif args[0] == "inspect":
         assert args[-1] == "collector"
@@ -152,6 +160,92 @@ def podman():
     with open(os.environ["TEST_PODMAN_LOG"], "a") as log:
         log.write(json.dumps(record) + "\n")
     sys.exit(status)
+
+
+def compare(mock_bin, shell, python, shell_managed, python_managed):
+    """Run both launchers against fresh backends with the same physical project."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        project = root / "spaces and 'quotes' $HOME"
+        project.mkdir()
+        home = root / "home"
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".codex").mkdir()
+        (home / ".codex/AGENTS.md").touch()
+        # Neither the checkout nor PYTHONPATH may supply application modules.
+        (project / "resources.py").write_text("raise RuntimeError('imported project code')")
+
+        def exercise(app, managed):
+            with tempfile.TemporaryDirectory(dir=root) as state:
+                log = Path(state, "log")
+                env = dict(os.environ, HOME=str(home), XDG_STATE_HOME=state, PYTHONPATH=str(project),
+                           PATH=f"{mock_bin}:{os.environ['PATH']}", TEST_PODMAN_LOG=str(log),
+                           TEST_PODMAN_IMAGE=str(Path(state, "image")),
+                           TERM_PROGRAM="terminal -v example", TZ="UTC")
+                trace = []
+
+                def invoke(*args, status=0, tty=(False, False), **overrides):
+                    log.write_text("")
+                    master, slave = os.openpty() if any(tty) else (None, None)
+                    try:
+                        result = subprocess.run(
+                            [app, *args], cwd=project, env=dict(env, **overrides),
+                            stdin=slave if tty[0] else None, input=None if tty[0] else "a prompt\n",
+                            stdout=slave if tty[1] else subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, timeout=30)
+                    finally:
+                        if master is not None:
+                            os.close(master)
+                            os.close(slave)
+                    assert result.returncode == status, (args, result)
+                    records = [json.loads(line) for line in log.read_text().splitlines()]
+                    for record in records:
+                        argv = record["args"]
+                        if "--cidfile" in argv:
+                            # The collector creates its own private temporary directory.
+                            argv[argv.index("--cidfile") + 1] = "<cidfile>"
+                        if "tty" in record:
+                            assert tuple(record["tty"]) == tty
+                            assert ("-t" in argv) == all(tty)
+                            assert "EXAMPLE=spaces 'quotes' \"double\" $HOME $(false)\nline" in argv
+                            assert record["stdin"] == ("" if tty[0] else "a prompt\n")
+                    trace.append((args, records, result.stdout, result.stderr, result.returncode))
+
+                if managed:
+                    invoke("--read-only", "--network=offline", "--share-instructions", "cat", "-")
+                    invoke("--isolated", "--identity=pi:work", status=1)
+                    return trace
+
+                invoke("status")
+                invoke("--profile", "review", "--share-instructions", "--share-memory",
+                       "-v", "/tmp/a b:/data:ro", "-p", "8000:80", "codex", "-p", "mine", "")
+                invoke("--devshell", "--", "--gc", "$HOME", "a\nb", status=37, TEST_EXIT_STATUS="37")
+                invoke("--network=offline", "cat", TEST_USED_GIB="71", TEST_STORE_USERS="other")
+                invoke("true")  # retry deferred collection
+                invoke("--gc")
+                for tty in ((True, False), (False, True), (True, True)):
+                    invoke("bash", tty=tty)
+                for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+                    with subprocess.Popen([app, "--network", "offline", "sleep"], cwd=project,
+                                          env=dict(env, TEST_WAIT_FOR_SIGNAL="1"),
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as job:
+                        try:
+                            assert select.select([job.stdout], [], [], 15)[0]
+                            assert job.stdout.readline() == b"ready\n"
+                            job.send_signal(sig)
+                            assert job.wait(timeout=10) == -sig, (sig, job.returncode)
+                            trace.append((sig, job.returncode))
+                        finally:
+                            if job.poll() is None:
+                                job.kill()
+                return trace
+
+        for old, new, managed in [(shell, python, False), (shell_managed, python_managed, True)]:
+            before, after = exercise(old, managed), exercise(new, managed)
+            for a, b in zip(before, after, strict=True):
+                assert a == b, (a, b)
+        print("Shell and Python Podman calls, mounts, maintenance, terminals and signals agree.")
 
 
 def check_registry(mock_bin, previous, current):
@@ -477,6 +571,8 @@ if __name__ == "__main__":
         podman()
     elif sys.argv[1] == "--storage":
         check_storage(sys.argv[2])
+    elif sys.argv[1] == "--compare":
+        compare(*sys.argv[2:])
     elif sys.argv[1] == "--registry":
         check_registry(*sys.argv[2:])
     else:

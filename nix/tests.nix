@@ -39,8 +39,10 @@ let
     {
       isDarwin,
       digest ? null,
+      reference ? false,
+      managed ? false,
     }:
-    import ./launcher.nix {
+    import (if reference then ./launcher-shell.nix else ./launcher.nix) {
       pkgs = pkgs // {
         stdenv = pkgs.stdenv // {
           hostPlatform = pkgs.stdenv.hostPlatform // {
@@ -69,10 +71,24 @@ let
         allowedEndpoints = [ ];
         compatible = true;
       };
-      podmanFlags = [
-        "-v"
-        "test-store:/var/nix-store"
-      ];
+      allowProtected = managed;
+      podmanFlags = (import ./render-podman-flags.nix { inherit (pkgs) lib; }) {
+        logDriver = "none";
+        volumes = pkgs.lib.optional (!managed) "test-store:/var/nix-store";
+        environment.EXAMPLE = "spaces 'quotes' \"double\" $HOME $(false)\nline";
+        capabilities = {
+          SYS_ADMIN = true;
+          NET_ADMIN = false;
+          NET_RAW = false;
+        };
+        securityOpt = [
+          "no-new-privileges"
+          "label=disable"
+        ];
+        userns = "keep-id:uid=1000,gid=1000";
+        annotations.test = "literal *";
+        extraOptions = [ "--passwd=false" ];
+      };
     };
 
   archiveLauncher =
@@ -86,6 +102,28 @@ let
       inherit (pkgs.stdenv.hostPlatform) isDarwin;
       digest = pkgs.lib.concatStrings (builtins.genList (_: digit) 64);
     });
+
+  compareLaunchers =
+    isDarwin:
+    let
+      pair =
+        managed:
+        pkgs.lib.concatMapStringsSep " "
+          (
+            reference:
+            pkgs.lib.getExe (testLauncher {
+              inherit isDarwin managed reference;
+            })
+          )
+          [
+            true
+            false
+          ];
+    in
+    ''
+      ${pkgs.python3}/bin/python3 ${./test-launcher.py} --compare ${mockPodman}/bin \
+        ${pair false} ${pair true}
+    '';
 
   subtestScript = builtins.concatStringsSep "\n" (
     map (t: ''
@@ -104,6 +142,8 @@ in
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${archiveLauncher true} ${mockPodman}/bin darwin
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} --registry ${mockPodman}/bin \
       ${registryLauncher "1"} ${registryLauncher "2"}
+    ${compareLaunchers false}
+    ${compareLaunchers true}
     touch $out
   '';
 

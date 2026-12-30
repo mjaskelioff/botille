@@ -448,6 +448,11 @@ Then run `nix run .`.  On macOS, first run `/path/to/botille/scripts/mac-build-i
 
 Modules merge with standard NixOS semantics: lists concatenate, and attribute sets merge by key.  Use `lib.mkForce` to replace defaults.  Modules that use `lib` must receive it as an argument, as the example does.  Runtime CLI flags (`-v`, `-p`) append after declarative settings.
 
+Each `extraOptions` element is one literal Podman argument.  Write
+`[ "--label" "team=one two" ]` for a flag and a value containing a space.
+The launcher preserves dollar signs and quotes in the value.  Nix supplies
+the Python interpreter along with the launcher.
+
 Set `resourceProfile` to choose a wrapper default.  Wrappers that already
 set Podman memory or CPU quotas in `extraOptions` default to `unlimited`
 so their limits remain in effect.  Avoid combining manual limits with a

@@ -1,6 +1,7 @@
 """Prepare a private network on the selected Podman backend before starting a session."""
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -174,28 +175,29 @@ def foreground(command):
                 continue
 
 
-def run(policy, image, storage, count, *args):
-    runner, command = args[:int(count)], args[int(count):]
+@contextmanager
+def connection(policy, image, selected_machine):
+    """Keep the network owner alive until the foreground session finishes."""
     mode = policy["mode"]
     print(f"botille: network {mode}", file=sys.stderr)
     options = [item for p in policy["publish"] for item in ("-p", p)]
     options += [item for d in policy["dns"] for item in ("--dns", d)]
 
-    def session(network, namespace=""):
+    def flags_for(network, namespace=""):
         flags = ["--network", network, "-e", f"BOTILLE_NETWORK={mode}"]
         if mode != "unrestricted":
             flags += ["--http-proxy=false", "-e", f"BOTILLE_NETNS={namespace}"]
         else:
             flags += options
-        return [*runner, command[0], *flags, *command[1:]]
+        return flags
 
     if mode in ("unrestricted", "offline"):
-        cmd = session("none" if mode == "offline" else policy["transport"])
-        os.execvp(cmd[0], cmd)
+        yield flags_for("none" if mode == "offline" else policy["transport"])
+        return
 
     backend = []
     if sys.platform == "darwin":
-        machine = runpy.run_path(storage)["selected_machine"]()
+        machine = selected_machine()
         if not machine:
             raise RuntimeError("filtered networking requires a verified rootless Podman machine")
         backend = ["podman", "machine", "ssh", machine]
@@ -235,7 +237,17 @@ read -r _ || true"""
             raise RuntimeError("network container exited before launch")
         if policy["hosts"]:
             print(f"botille: host {host} TCP {policy['hosts']}", file=sys.stderr)
-        return foreground(session("container:" + cid, namespace))
+        yield flags_for("container:" + cid, namespace)
+
+
+def run(policy, image, storage, count, *args):
+    """Adapter for the reference shell launcher."""
+    runner, command = args[:int(count)], args[int(count):]
+    with connection(policy, image, lambda: runpy.run_path(storage)["selected_machine"]()) as flags:
+        cmd = [*runner, command[0], *flags, *command[1:]]
+        if policy["mode"] in ("unrestricted", "offline"):
+            os.execvp(cmd[0], cmd)
+        return foreground(cmd)
 
 
 if __name__ == "__main__":
