@@ -1,6 +1,7 @@
 """Host-side coordination of login exchange and opt-in legacy home migration."""
 
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
@@ -25,7 +26,8 @@ def helper(script, image, action, agent, workdir, volumes):
             Path(script).read_text(), action, agent, workdir]
 
 
-def migrate(action, script, image, archive, legacy, project, login, agent, workdir):
+def migrate(action, script, image, archive, legacy, project, login, agent, workdir,
+            storage, architecture):
     if not exists("volume", legacy):
         raise RuntimeError(f"legacy volume {legacy} does not exist")
     apply = action == "apply"
@@ -38,7 +40,9 @@ def migrate(action, script, image, archive, legacy, project, login, agent, workd
             volumes.append(f"{volume}:{mount}")
         elif exists("volume", volume):
             volumes.append(f"{volume}:{mount}:ro")
-    if not exists("image", image):
+    if not archive:
+        runpy.run_path(storage)["ensure_registry"](image, architecture, exists("image", image))
+    elif not exists("image", image):
         with open(archive, "rb") as source:
             subprocess.run(["podman", "load"], stdin=source, stdout=sys.stderr, check=True)
     print(f"{'Migration' if apply else 'Preview'} for {workdir} from {legacy} to {project}", flush=True)

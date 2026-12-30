@@ -21,6 +21,14 @@ def check_storage(source):
     storage = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(storage)
 
+    for ref in ["example.org/botille:latest", "botille", "example.org/botille@sha256:1234"]:
+        try:
+            storage.ensure_registry(ref, "amd64", False)
+        except RuntimeError as error:
+            assert "digest" in str(error)
+        else:
+            raise AssertionError(ref)
+
     current = "botille:" + "1" * 32
     old = "botille:" + "2" * 32
     with patch.object(storage, "query") as query:
@@ -111,11 +119,24 @@ def podman():
             print(os.environ.get("TEST_STORE_USERS", "collector"))
     elif args[:2] == ["machine", "inspect"]:
         print(os.environ.get("TEST_MACHINE_STATE", "running"))
+    elif args[0] == "pull":
+        assert args[1] == "--platform" and args[2] in ("linux/amd64", "linux/arm64")
+        assert re.fullmatch(r"example\.org/botille@sha256:[12]{64}", args[3])
+        status = int(os.environ.get("TEST_PULL_STATUS", 0))
+        if not status:
+            (image.parent / args[3].split(":")[-1]).write_text(args[2])
+            print("Podman pull diagnostic")
+    elif args[:2] == ["image", "exists"] and "@" in args[-1]:
+        status = 0 if (image.parent / args[-1].split(":")[-1]).exists() else 1
     elif args[:2] == ["image", "exists"]:
         status = 0 if args[-1] != "botille:mock-image" or image.exists() else 1
     elif args[:2] == ["image", "inspect"]:
         identity = "id-" + args[-1].split(":")[-1]
-        if args[-2] == "{{.Id}}":
+        if "RepoDigests" in args[-2]:
+            platform = (image.parent / args[-1].split(":")[-1]).read_text()
+            print(os.environ.get("TEST_PLATFORM", platform),
+                  json.dumps([os.environ.get("TEST_DIGEST", args[-1])]))
+        elif args[-2] == "{{.Id}}":
             print(identity)
         else:
             print(identity, json.dumps([ENTRYPOINT]))
@@ -131,6 +152,43 @@ def podman():
     with open(os.environ["TEST_PODMAN_LOG"], "a") as log:
         log.write(json.dumps(record) + "\n")
     sys.exit(status)
+
+
+def check_registry(mock_bin, previous, current):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log = root / "log"
+        env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=str(root / "state"),
+                   PATH=f"{mock_bin}:{os.environ['PATH']}", TEST_PODMAN_LOG=str(log),
+                   TEST_PODMAN_IMAGE=str(root / "archive"))
+
+        def launch(app, *, fail=False, cold=False, **extra):
+            log.write_text("")
+            result = subprocess.run([app, "--network", "offline", "--", "-p", "review"],
+                                    cwd=tmp, env=dict(env, **extra), input="", text=True,
+                                    capture_output=True)
+            calls = [json.loads(line)["args"] for line in log.read_text().splitlines()]
+            ref = "example.org/botille@sha256:" + ("1" if app == previous else "2") * 64
+            assert not any(c[0] == "load" or c[:2] == ["image", "rm"] for c in calls)
+            assert [c[-1] for c in calls if c[0] == "pull"] == ([ref] if cold else [])
+            if fail:
+                assert result.returncode and all(c[0] != "run" for c in calls), result
+                return
+            assert result.returncode == 0 and result.stdout == '{"ok":true}\n', result
+            args = calls[-1]
+            assert ref in args and "--pull=never" in args
+            assert args[args.index(ENTRYPOINT) + 1:] == ["codex", "-p", "review"]
+
+        launch(previous, cold=True)
+        # A missing digest must never select the last working image silently.
+        launch(current, cold=True, fail=True, TEST_PULL_STATUS="125")
+        launch(previous, TEST_PULL_STATUS="125")
+        launch(current, cold=True)
+        launch(current, fail=True, TEST_PLATFORM="linux/other")
+        launch(current, fail=True, TEST_DIGEST="example.org/botille@sha256:" + "1" * 64)
+        launch(current, TEST_PULL_STATUS="125")
+        launch(previous, TEST_PULL_STATUS="125")
+        print("Pinned launch, missing digest, offline restart and rollback passed.")
 
 
 def check(launcher, mock_bin, platform):
@@ -419,5 +477,7 @@ if __name__ == "__main__":
         podman()
     elif sys.argv[1] == "--storage":
         check_storage(sys.argv[2])
+    elif sys.argv[1] == "--registry":
+        check_registry(*sys.argv[2:])
     else:
         check(*sys.argv[1:])

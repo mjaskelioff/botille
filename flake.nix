@@ -41,6 +41,18 @@
     let
       cacheData = import ./nix/caches.nix;
       variants = builtins.fromJSON (builtins.readFile ./nix/variants.json);
+      # The first publication supplies the pins for the launchers in a
+      # separate, reviewable change.  Archive builds are independent of it.
+      registry =
+        if builtins.pathExists ./nix/images.json then
+          let
+            release = builtins.fromJSON (builtins.readFile ./nix/images.json);
+          in
+          assert builtins.match "[0-9a-f]{40}" release.source != null;
+          assert builtins.attrNames release.images == builtins.sort builtins.lessThan variants;
+          release.images
+        else
+          { };
       linuxSystem = system: { "aarch64-darwin" = "aarch64-linux"; }.${system} or system;
 
       # Core builder - wraps all per-system derivations so that both
@@ -49,10 +61,17 @@
         {
           system,
           variant ? "full",
+          registryImage ? null,
           extraHomeManagerModules ? [ ],
           extraContainerModules ? [ ],
         }:
         assert builtins.elem variant variants;
+        assert
+          registryImage == null
+          || (
+            extraHomeManagerModules == [ ]
+            && builtins.match "[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}" registryImage != null
+          );
         let
           # The container image and everything inside it are Linux
           # derivations.  On Darwin they are built for the matching Linux
@@ -162,7 +181,12 @@
 
           launcher = import ./nix/launcher.nix {
             pkgs = hostPkgs;
-            inherit container podmanFlags variant;
+            inherit
+              container
+              podmanFlags
+              variant
+              registryImage
+              ;
             networkConfig = {
               inherit (containerConfig)
                 networkPolicy
@@ -189,9 +213,9 @@
               containerConfig.volumes == [ ]
               && builtins.all (flag: flag == "--passwd=false") containerConfig.extraOptions
               && (containerConfig.environment.BOTILLE_DEVSHELL or "0") != "1"
-              && builtins.all (
-                cap: cap == "SYS_ADMIN" || containerConfig.capabilities.${cap} != true
-              ) (builtins.attrNames containerConfig.capabilities);
+              && builtins.all (cap: cap == "SYS_ADMIN" || containerConfig.capabilities.${cap} != true) (
+                builtins.attrNames containerConfig.capabilities
+              );
             inherit (containerConfig) resourceProfile volumePrefix;
           };
 
@@ -231,12 +255,26 @@
           };
         in
         {
-          packages = lib.mapAttrs' (name: value: lib.nameValuePair "container-${name}" value.container) images // {
-            inherit container;
-            default = container;
-          };
+          packages =
+            lib.mapAttrs' (name: value: lib.nameValuePair "container-${name}" value.container) images
+            // {
+              inherit container;
+              default = container;
+            };
 
-          apps = lib.mapAttrs (_: value: value.app) images // { default = built.app; };
+          apps =
+            lib.mapAttrs (_: value: value.app) images
+            // lib.mapAttrs' (
+              variant: refs:
+              lib.nameValuePair "registry-${variant}"
+                (mkBotille {
+                  inherit system variant;
+                  registryImage = refs.${linuxSystem system};
+                }).app
+            ) registry
+            // {
+              default = built.app;
+            };
 
           checks = {
             inherit (tests) launcher-args;

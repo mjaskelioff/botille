@@ -2,6 +2,7 @@
   pkgs,
   container,
   variant ? "full",
+  registryImage ? null,
   podmanFlags,
   networkConfig,
   linuxTools ? [
@@ -19,6 +20,7 @@
 let
   inherit (pkgs.lib) optionals optionalString;
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+  architecture = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "amd64";
   staticFlags = builtins.concatStringsSep " \\\n      " podmanFlags;
   networkDefaults = pkgs.lib.escapeShellArg (builtins.toJSON networkConfig);
 in
@@ -247,8 +249,8 @@ pkgs.writeShellApplication {
       ''}
     fi
 
-    image=${pkgs.lib.escapeShellArg image}
-    nix_store_path="${container}"
+    image=${pkgs.lib.escapeShellArg (if registryImage == null then image else registryImage)}
+    nix_store_path="${if registryImage == null then container else ""}"
     prefix=${pkgs.lib.escapeShellArg volumePrefix}
     key="''${work_hash:0:16}"
     agent="''${identity%%:*}"
@@ -276,7 +278,8 @@ pkgs.writeShellApplication {
     fi
     if [ -n "$migration" ]; then
       exec "''${homes[@]}" "$migration" ${./home-state.py} "$image" "$nix_store_path" \
-        "$prefix-home" "$project_home" "$login" "$agent" "$container_workdir"
+        "$prefix-home" "$project_home" "$login" "$agent" "$container_workdir" \
+        ${./storage.py} ${architecture}
     fi
     # Protected sessions keep both directories in the writable layer.
     if [ "$workspace" = direct ]; then
@@ -311,7 +314,7 @@ pkgs.writeShellApplication {
     # so collection always checks the volume this launch will actually use.
     image_entrypoint=$(${pkgs.python3}/bin/python3 -I ${./storage.py} \
       "$image" "$nix_store_path" "${./gc-store.sh}" "${./session-tmp.sh}" "$collect" \
-      ${if isDarwin then "darwin" else "linux"} \
+      ${if isDarwin then "darwin" else "linux"} ${architecture} ${pkgs.lib.escapeShellArg variant} \
       "''${static_flags[@]}" \
       "''${volume_flags[@]}" </dev/null)
     if [ "$collect" = true ]; then
@@ -406,13 +409,18 @@ pkgs.writeShellApplication {
     fi
 
     echo "botille: starting container ($workspace, $profile_summary)" >&2
-    ${if variant == "full" then ''
-      if [ "''${#container_args[@]}" -eq 0 ]; then
-        container_args=(/bin/bash)
-      fi
-    '' else ''
-      container_args=(${pkgs.lib.escapeShellArg variant} "''${container_args[@]}")
-    ''}
+    ${
+      if variant == "full" then
+        ''
+          if [ "''${#container_args[@]}" -eq 0 ]; then
+            container_args=(/bin/bash)
+          fi
+        ''
+      else
+        ''
+          container_args=(${pkgs.lib.escapeShellArg variant} "''${container_args[@]}")
+        ''
+    }
     runner=(podman)
     startup_dir=$container_workdir
     if [ "$workspace" != direct ]; then

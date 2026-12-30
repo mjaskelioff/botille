@@ -36,7 +36,10 @@ let
     exec ${pkgs.python3}/bin/python3 ${./test-launcher.py} --podman "$@"
   '';
   testLauncher =
-    isDarwin:
+    {
+      isDarwin,
+      digest ? null,
+    }:
     import ./launcher.nix {
       pkgs = pkgs // {
         stdenv = pkgs.stdenv // {
@@ -46,7 +49,13 @@ let
         };
         podman = mockPodman;
       };
-      container = pkgs.writeText "mock-botille-image" "archive";
+      container =
+        if digest == null then
+          pkgs.writeText "mock-botille-image" "archive"
+        else
+          throw "registry app requested an archive";
+      variant = if digest == null then "full" else "codex";
+      registryImage = if digest == null then null else "example.org/botille@sha256:${digest}";
       image = "botille:mock-image";
       linuxTools = [ ];
       networkConfig = {
@@ -79,8 +88,31 @@ in
     ${pkgs.python3}/bin/python3 ${./test-network.py} --unit ${./network.py}
     ${pkgs.python3}/bin/python3 ${./test-homes.py} --helper ${./home-state.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} --storage ${./storage.py}
-    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher false)} ${mockPodman}/bin linux
-    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher true)} ${mockPodman}/bin darwin
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${
+      pkgs.lib.getExe (testLauncher {
+        isDarwin = false;
+      })
+    } ${mockPodman}/bin linux
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${
+      pkgs.lib.getExe (testLauncher {
+        isDarwin = true;
+      })
+    } ${mockPodman}/bin darwin
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} --registry ${mockPodman}/bin \
+      ${builtins.concatStringsSep " " (
+        map
+          (
+            char:
+            pkgs.lib.getExe (testLauncher {
+              isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+              digest = builtins.concatStringsSep "" (builtins.genList (_: char) 64);
+            })
+          )
+          [
+            "1"
+            "2"
+          ]
+      )}
     touch $out
   '';
 

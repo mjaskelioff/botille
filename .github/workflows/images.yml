@@ -15,7 +15,7 @@ concurrency:
 jobs:
   prepare:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-images]')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     outputs:
       variants: ${{ steps.list.outputs.variants }}
     steps:
@@ -34,7 +34,7 @@ jobs:
       matrix:
         system: [x86_64-linux, aarch64-linux]
         variant: ${{ fromJSON(needs.prepare.outputs.variants) }}
-    runs-on: ${{ matrix.system == 'x86_64-linux' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ matrix.system == 'x86_64-linux' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
@@ -62,7 +62,7 @@ jobs:
 
   release:
     needs: image
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -89,3 +89,37 @@ jobs:
             images.json
             measurements.json
           if-no-files-found: error
+
+  verify:
+    needs: release
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-release
+          path: release
+      - name: Test the candidate pins and restart from the local cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp release/images.json nix/images.json
+          git add --intent-to-add nix/images.json
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GH_TOKEN
+          opts=(--network offline --read-only --profile unlimited --)
+          nix run .#registry-codex -- "${opts[@]}" --version
+          nix run .#registry-full -- "${opts[@]}" codex --version
+          docker logout ghcr.io
+          nix run --offline .#registry-codex -- "${opts[@]}" --version
