@@ -5,6 +5,7 @@
   podmanFlags,
   hostPorts ? [ ],
   allowLan ? false,
+  allowProtected ? false,
   resourceProfile ? "standard",
   volumePrefix ? "botille",
   image ? "botille:${container.imageTag}",
@@ -82,6 +83,8 @@ pkgs.writeShellApplication {
     # first removing and reloading the image.
     allow_lan=${allowLanInit}
     devshell=false
+    workspace=direct
+    patch=""
     share_claude=false
     share_memory=false
     share_instructions=false
@@ -103,6 +106,31 @@ pkgs.writeShellApplication {
         esac
       fi
       case "$1" in
+        --read-only|--isolated)
+          if [ "$workspace" != direct ]; then
+            echo "botille: choose only one workspace mode" >&2
+            exit 1
+          fi
+          workspace="''${1#--}"
+          shift
+          ;;
+        --export-patch|--export-patch=*)
+          if [ -n "$patch" ]; then
+            echo "botille: choose only one patch destination" >&2
+            exit 1
+          fi
+          if [ "$1" = --export-patch ]; then
+            shift
+            patch="''${1:-}"
+          else
+            patch="''${1#--export-patch=}"
+          fi
+          if [ -z "$patch" ]; then
+            echo "botille: --export-patch requires a new file outside the project" >&2
+            exit 1
+          fi
+          shift
+          ;;
         --identity|--identity=*)
           if [ -n "$identity" ]; then
             echo "botille: select only one identity" >&2
@@ -223,6 +251,25 @@ pkgs.writeShellApplication {
       esac
     done
 
+    if [ -n "$patch" ] && [ "$workspace" != isolated ]; then
+      echo "botille: --export-patch requires --isolated" >&2
+      exit 1
+    fi
+    if [ "$workspace" != direct ]; then
+      if "$devshell" || "$share_memory" || [ -n "$identity" ] || [ "''${#volume_flags[@]}" -gt 0 ]; then
+        echo "botille: --$workspace cannot use --devshell, --share-memory, --identity or extra volumes" >&2
+        exit 1
+      fi
+      if [[ "$host_workdir" == *:* || "$HOME" == *:* ]]; then
+        echo "botille: a mount path contains a colon" >&2
+        exit 1
+      fi
+      ${optionalString (!allowProtected) ''
+        echo "botille: --$workspace requires a wrapper without additional mounts, raw options, capabilities or an automatic devshell" >&2
+        exit 1
+      ''}
+    fi
+
     image=${pkgs.lib.escapeShellArg image}
     nix_store_path="${container}"
     prefix=${pkgs.lib.escapeShellArg volumePrefix}
@@ -256,11 +303,14 @@ pkgs.writeShellApplication {
       exec "''${homes[@]}" "$migration" ${./home-state.py} "$image" "$nix_store_path" \
         "$prefix-home" "$project_home" "$login" "$agent" "$container_workdir"
     fi
-    if ! "$custom_home"; then
-      volume_flags+=(-v "$project_home:/home/user")
-    fi
-    if ! "$custom_store"; then
-      volume_flags+=(-v "$project_store:/var/nix-store")
+    # Protected sessions keep both directories in the writable layer.
+    if [ "$workspace" = direct ]; then
+      if ! "$custom_home"; then
+        volume_flags+=(-v "$project_home:/home/user")
+      fi
+      if ! "$custom_store"; then
+        volume_flags+=(-v "$project_store:/var/nix-store")
+      fi
     fi
     resource_flags=()
     if [ "$collect" != true ]; then
@@ -297,7 +347,7 @@ pkgs.writeShellApplication {
     fi
     # Forward host terminal identity so CLI tools (claude, delta, etc.)
     # can detect the real emulator and enable full colour/highlighting.
-    term_env=""
+    terminal_flags=()
     for _var in \
       TERM_PROGRAM TERM_PROGRAM_VERSION \
       KITTY_WINDOW_ID KITTY_PID \
@@ -310,18 +360,14 @@ pkgs.writeShellApplication {
       TERMINATOR_UUID \
       TILIX_ID \
     ; do
-      eval "_val=\''${!_var:-}"
+      _val="''${!_var:-}"
       if [ -n "$_val" ]; then
-        term_env="$term_env -e $_var=$_val"
+        terminal_flags+=(-e "$_var=$_val")
       fi
     done
 
     # Forward host timezone
-    tz_env=""
-    if [ -n "''${TZ:-}" ]; then
-      tz_env="-e TZ=$TZ"
-    fi
-    tz_mount=""
+    tz_env="''${TZ:-}"
     ${
       if isDarwin then
         # Bind sources resolve inside the podman machine VM, so mounting
@@ -331,14 +377,14 @@ pkgs.writeShellApplication {
           if [ -z "$tz_env" ]; then
             _lt=$(readlink /etc/localtime 2>/dev/null || true)
             case "$_lt" in
-              *zoneinfo/*) tz_env="-e TZ=''${_lt#*zoneinfo/}" ;;
+              *zoneinfo/*) tz_env="''${_lt#*zoneinfo/}" ;;
             esac
           fi
         ''
       else
         ''
           if [ -f /etc/localtime ]; then
-            tz_mount="-v /etc/localtime:/etc/localtime:ro"
+            volume_flags+=(-v /etc/localtime:/etc/localtime:ro)
           fi
         ''
     }
@@ -368,9 +414,11 @@ pkgs.writeShellApplication {
           fi
         ''
     }
-    devshell_env=""
+    if [ -n "$tz_env" ]; then
+      terminal_flags+=(-e "TZ=$tz_env")
+    fi
     if [ "$devshell" = true ]; then
-      devshell_env="-e BOTILLE_DEVSHELL=1"
+      terminal_flags+=(-e BOTILLE_DEVSHELL=1)
     fi
 
     # --share-memory: mount only the current
@@ -405,13 +453,30 @@ pkgs.writeShellApplication {
       volume_flags+=("-v" "$_proj:$_cfg/projects/$_container_proj")
     fi
 
-    echo "botille: starting container ($profile_summary)" >&2
+    echo "botille: starting container ($workspace, $profile_summary)" >&2
     if [ "''${#container_args[@]}" -eq 0 ]; then
       container_args=(/bin/bash)
     fi
     runner=(podman)
-    if [ -n "$identity" ]; then
+    startup_dir=$container_workdir
+    if [ "$workspace" != direct ]; then
+      # Keep activation outside the checkout.  Enter it only after the
+      # image has dropped its mount capability and trust has been reset.
+      startup_dir=/tmp
+      terminal_flags+=(-e BOTILLE_DEVSHELL=0)
+      container_args=(/bin/bash -euc "$(<${./protected-session.sh})" botille-protected
+        "$container_workdir" "$workspace" "''${container_args[@]}")
+      if [ "$workspace" = read-only ]; then
+        volume_flags+=(-v "$host_workdir:$container_workdir:ro")
+      else
+        runner=(${pkgs.python3}/bin/python3 -I ${./isolated.py} ${./snapshot.py}
+          "$image" "$host_workdir" "$container_workdir" "$patch" "$memory" "$cpus")
+      fi
+    elif [ -n "$identity" ]; then
       runner=("''${homes[@]}" run ${./home-state.py} "$image" "$project_home" "$login" "$agent")
+    fi
+    if [ "$workspace" = direct ]; then
+      volume_flags+=(-v "$host_workdir:$container_workdir")
     fi
     # Podman owns cleanup even when the client loses its connection.
     # shellcheck disable=SC2086
@@ -421,17 +486,13 @@ pkgs.writeShellApplication {
       "''${tty_flags[@]}" \
       $lan_annotation \
       $host_port_annotation \
-      $term_env \
-      $devshell_env \
-      $tz_env \
-      $tz_mount \
+      "''${terminal_flags[@]}" \
       "''${port_flags[@]}" \
       "''${volume_flags[@]}" \
       --pull=never \
       --detach-keys="" \
-      -e "BOTILLE_WORKDIR=$container_workdir" \
-      -w "$container_workdir" \
-      -v "$host_workdir:$container_workdir" \
+      -e "BOTILLE_WORKDIR=$startup_dir" \
+      -w "$startup_dir" \
       --entrypoint /bin/bash "$image" -euc "$(<${./session-tmp.sh})" \
       botille-session "$image_entrypoint" "''${container_args[@]}"
   '';

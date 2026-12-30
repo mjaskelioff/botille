@@ -164,6 +164,14 @@
           launcher = import ./nix/launcher.nix {
             pkgs = hostPkgs;
             inherit container podmanFlags;
+            # Raw options can add mounts or bypass the entrypoint.
+            allowProtected =
+              containerConfig.volumes == [ ]
+              && builtins.all (flag: flag == "--passwd=false") containerConfig.extraOptions
+              && (containerConfig.environment.BOTILLE_DEVSHELL or "0") != "1"
+              && builtins.all (
+                cap: cap == "SYS_ADMIN" || containerConfig.capabilities.${cap} != true
+              ) (builtins.attrNames containerConfig.capabilities);
             hooksDir = if isDarwin then null else (import ./nix/firewall.nix { inherit pkgs; }).hooksDir;
             inherit (containerConfig) hostPorts allowLan resourceProfile volumePrefix;
           };

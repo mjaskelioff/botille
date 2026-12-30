@@ -92,6 +92,7 @@ in
   ai-tools = pkgs.testers.runNixOSTest {
     name = "botille-ai-tools";
     nodes.machine = {
+      environment.systemPackages = [ pkgs.git ];
       virtualisation = {
         podman.enable = true;
         diskSize = 65536;
@@ -151,6 +152,9 @@ in
 
       with subtest("project homes, login sharing and migration"):
           machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-homes.py} ${pkgs.lib.getExe launcher} ${pkgs.lib.getExe launcher} botille")})
+
+      with subtest("read-only and isolated workspaces"):
+          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-workspaces.py} ${pkgs.lib.getExe launcher}")})
 
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'

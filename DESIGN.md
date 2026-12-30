@@ -4,7 +4,7 @@
 
 Run AI coding agents (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, Pi) inside a Nix-built container using rootless Podman, with the current working directory mounted at a stable `/work/<name>-<hash>` path.  Invoked purely through `nix run` — no separate binary to install.
 
-## Architecture
+## Architecture for direct editing
 
 ```
 +--------------------------------------------------------+
@@ -36,6 +36,33 @@ checks for each stage.
 - Container image path is baked in at Nix evaluation time (no runtime `nix build`)
 - Uses dockerTools’ immutable image tag and queries the selected Podman backend before loading.  No host marker is trusted after image pruning, connection changes, or VM resets.
 - Runs the container with mounts and drops user into an interactive shell
+
+#### Workspace selection
+
+The [workspace modes](README.md#workspace-modes) keep the same container
+path.  Only direct sessions attach the project's writable home and store.
+Both protected modes activate the image in `/tmp`, with a disposable home
+and store in the container layer.  After the entrypoint releases
+`SYS_ADMIN`, `protected-session.sh` removes the image's default Claude
+approvals, disables Git hooks and fsmonitor, sets `BOTILLE_WORKDIR` and
+enters the project.  A read-only session verifies the mount and its
+submounts in `/proc/self/mountinfo` before running the command.
+
+For an isolated session, `isolated.py` starts an offline helper without
+capabilities.  It mounts the checkout read-only and requests an anonymous
+Podman volume.  Inside the helper, `snapshot.py` reads the index and
+ignore rules through a clean Git directory, copies selected files and
+records the initial tree.  The foreground container mounts only the copy
+at the project path.  Its Git index is independent of the helper's.
+
+The helper waits on a private pipe while the foreground command owns
+the terminal.  On success, an explicit export request makes the helper
+compare the final files against its original tree.  The launcher receives
+the diff on the pipe and links a completed temporary file into place
+without replacing an existing path.  Neither container receives the
+destination.  On interruption the launcher stops the foreground container
+and skips export.  Closing the pipe releases the helper and Podman removes
+its anonymous volume.
 
 #### Session resources
 
@@ -214,6 +241,9 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── firewall.nix      → OCI hook: iptables LAN-blocking script
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
 │   ├── launcher.nix      → launcher options and session startup
+│   ├── isolated.py       → workspace lifetime and patch publication
+│   ├── snapshot.py       → offline Git snapshot and comparison
+│   ├── protected-session.sh → read-only mount check and trust reset
 │   ├── homes.py         → host coordination for logins and migration
 │   ├── home-state.py    → offline credential exchange and scoped imports
 │   ├── resources.py      → session budgets and live Podman statistics
@@ -227,7 +257,7 @@ flake.nix                 → thin orchestrator wiring modules together
 └── formatter             → nixfmt
 ```
 
-## Execution Flow
+## Execution flow for direct editing
 
 1. User runs `nix run 'github:mjaskelioff/botille'`
 2. Nix builds the launcher script (which depends on the container image, so both are built/cached)
@@ -246,7 +276,7 @@ flake.nix                 → thin orchestrator wiring modules together
 8. User lands in a shell with `claude`, `codex`, `gemini`, `copilot`, `opencode`, `pi`, `nix`, `git` on `$PATH`, working dir `/work/<name>-<hash>`
 9. On exit, file changes persist in host `cwd`; home directory and nix store persist in volumes
 
-## Volume Layout
+## Volume layout for direct editing
 
 | Mount             | Source                          | Purpose                              |
 |-------------------|---------------------------------|--------------------------------------|

@@ -56,7 +56,7 @@ nix run 'github:mjaskelioff/botille' -- --share-claude claude
 nix run 'github:mjaskelioff/botille' -- --share-memory claude
 ```
 
-Your current directory is mounted at `/work/<name>-<hash>` inside the container.  The name comes from the directory basename, and the hash comes from its physical absolute host path.  Repeated launches and symlink aliases use the same container path; directories with the same name at different host paths use different container paths.  File changes persist on the host.  Credentials and installed packages persist in Podman volumes.
+Your project appears at `/work/<name>-<hash>` inside the container.  The name comes from the directory basename, and the hash comes from its physical absolute host path.  Repeated launches and symlink aliases use the same container path.  Different host paths get different container paths.  By default, file changes persist on the host and credentials and installed packages persist in Podman volumes.
 
 Put Botille options before the container command.  Once the command starts, its arguments pass through unchanged: `botille --port 3000:3000 codex -p review` publishes a port and selects the Codex profile named `review`.  An explicit `--` also ends Botille option parsing.
 
@@ -69,6 +69,75 @@ The flake reads the `mjaskelioff-botille` cache and upstream binary caches when 
 ```sh
 alias botille="nix run 'github:mjaskelioff/botille' --"
 ```
+
+### Workspace modes
+
+Run Botille from the project directory.  Choose how the command can
+access your checkout independently of its resource profile.
+
+| Mode | Files visible to the command | Where changes go |
+|---|---|---|
+| Default | Live directory, including Git metadata and ignored files | Directly to the host |
+| `--read-only` | Same live directory, mounted read-only | Writes to the checkout fail |
+| `--isolated` | A writable snapshot with a fresh Git index | Discarded on exit unless you request a patch |
+
+```sh
+botille --read-only --profile review git status --short
+botille --isolated make test
+botille --isolated --export-patch ../changes.patch codex
+git apply --stat ../changes.patch
+git apply --check ../changes.patch
+```
+
+Both protected modes start with a fresh home and Nix store.  They discard
+logins, history, trust decisions and installed packages on exit.  To sign
+in and use an agent in the same session, start a shell with
+`botille --isolated` and run both commands there.  Startup can take
+longer because the store is initialized each time.
+
+For Codex sandbox commands, pair `--read-only` with `codex sandbox -P :read-only`.
+The `:workspace` profile can try to create `.agents` during startup.
+Use `--isolated` when the inner sandbox needs a writable project.
+
+Botille skips automatic devshell approval, disables Git hooks and the Git
+file system monitor, and clears Claude's default project approvals and
+permission grants.  These modes reject `--devshell`, `--identity`,
+`--share-memory`, extra volumes and wrappers with raw Podman options or
+additional capabilities.  Read-only instruction sharing remains opt-in.
+The network policy is unchanged.  A command can still read secrets in
+visible files and send them over the network.
+
+#### What the snapshot includes
+
+Start at a Git root with its own `.git` directory.  Linked worktrees and
+repositories with submodules are refused.  You can inspect their files
+with `--read-only`.  External Git directories are never mounted automatically.
+
+The snapshot takes the current on-disk contents of tracked files and
+non-ignored untracked files.  Local edits and deletions are reflected in
+the copy.  The working file wins over staged contents.  Botille uses
+`.gitignore` and `.git/info/exclude`, without the host's global ignore
+file.  Tracked files matching ignore rules are included.  Symlinks stay
+links, executable bits are preserved and empty directories are omitted.
+Avoid editing the checkout while Botille copies it.
+
+The copy has no Git history, remotes or project Git configuration.  Its
+initial files are staged in a new repository.  Use `git diff` to see
+unstaged edits.  The original checkout is never mounted in the agent's
+container.
+
+#### Exporting edits
+
+Use `--export-patch FILE` with `--isolated` and choose a **new file outside
+the checkout**.  After a successful command, Botille writes a binary-capable
+Git patch against the starting snapshot.  It includes edits, deletions,
+mode changes and new non-ignored files, regardless of staging in the
+session.  Git metadata and newly ignored build products stay out.  An
+unchanged snapshot produces an empty file.  Failure or interruption
+discards the session without publishing a patch.
+
+Review the patch before applying it.  Botille never applies it for you.
+Check again if the host files have changed since launch.
 
 ### Resource profiles and monitoring
 
@@ -96,7 +165,7 @@ limit.  On macOS these are the Linux VM's resources.  It prints the limits
 on stderr and checks them inside the container before starting the command.
 Limited profiles configure Nix to build one derivation at a time with the
 session's CPU count per build.  Explicit `NIX_CONFIG` settings take
-precedence.  The `review` profile still mounts the project read-write.
+precedence.  The `review` profile by itself still mounts the project read-write.
 
 `botille status` shows backend capacity, free storage and running sessions.
 `botille sessions` shows just the table.  The CPU columns show the quota
@@ -117,8 +186,8 @@ A plain `botille codex` starts with the home and Nix store belonging to
 the current checkout.  Sign in once for that checkout.  Another checkout
 gets its own files, even when the two directories have the same name.
 The identity comes from the physical **path**.  Reusing a path for
-untrusted code reuses its state.  Use a fresh directory for an unfamiliar
-checkout and leave sharing options off.
+untrusted code reuses its state.  Use `--read-only` or `--isolated` for an
+unfamiliar checkout and leave sharing options off.
 
 To use the same Codex account across trusted projects, pick a name and
 supply it on **each** invocation.
@@ -325,6 +394,9 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 
 ### Volumes
 
+Direct editing uses the mounts below.  See [workspace modes](#workspace-modes)
+for disposable storage.
+
 | Mount | Podman volume | Purpose |
 |---|---|---|
 | `/work/<name>-<hash>` | bind: physical host `$PWD` | Project files (read-write) |
@@ -361,7 +433,7 @@ After a successful export, `scripts/mac-build-image.sh` trims the separate `boti
 
 ## 🛡️ Security
 
-The primary security boundary is the **rootless Podman container**.  The working directory is bind-mounted read-write; explicit sharing options expose additional paths.  Linux blocks LAN/private ranges by default.  **macOS does not block LAN access**.
+The primary security boundary is the **rootless Podman container**.  Direct editing gives the command write access to your checkout.  Choose a [workspace mode](#workspace-modes) before running unfamiliar code.  Explicit sharing options expose additional paths.  Linux blocks LAN/private ranges by default.  **macOS does not block LAN access**.
 `--host-port PORT` opens a surgical exception for a single TCP port on the host — the host service **must** bind to `127.0.0.1` to prevent LAN exposure.
 `--allow-lan` disables the network firewall entirely for that run — use only when needed.
 

@@ -334,15 +334,19 @@ def check(launcher, mock_bin, platform):
         assert home_spec not in call["args"] and "custom:/home/user" in call["args"]
         assert command(call["args"]) == ["codex", "--identity", "mine"]
 
-        forwarded = ["codex", "-p", "review", "--port", "literal", "--allow-lan", "-v", "data"]
+        forwarded = ["codex", "-p", "review", "--port", "literal", "--allow-lan", "-v", "data",
+                     "--isolated", "--read-only", "--export-patch", "pass-through"]
         call, _ = run(first, "-p", "127.0.0.1:8000:8000", "--devshell",
                       "--volume", "/tmp/a b:/data:ro", "--host-port", "8080", *forwarded)
         assert command(call["args"]) == forwarded
         assert value(call["args"], "-p") == "127.0.0.1:8000:8000"
         assert "/tmp/a b:/data:ro" in call["args"]
         assert "BOTILLE_DEVSHELL=1" in call["args"]
-        call, _ = run(first, "--", *forwarded)
+        call, _ = run(first, "--", *forwarded,
+                      env_extra={"TERM_PROGRAM": "terminal -v /host:/data", "TZ": "UTC -v /a:/b"})
         assert command(call["args"]) == forwarded
+        assert "TERM_PROGRAM=terminal -v /host:/data" in call["args"]
+        assert "TZ=UTC -v /a:/b" in call["args"]
         call, _ = run(first)
         assert command(call["args"]) == ["/bin/bash"]
 
@@ -384,6 +388,10 @@ def check(launcher, mock_bin, platform):
                      ["--profile", "review", "--gc"], ["--identity"], ["--identity=codex:../bad"],
                      ["--identity", "unknown:work"], ["--identity", "codex:one", "--identity=pi:two"],
                      ["--identity=codex:work", "true"],  # explicit store override in this fixture
+                     ["--read-only"], ["--isolated"],  # wrapper has a custom store
+                     ["--isolated", "--read-only"], ["--read-only", "--devshell"],
+                     ["--export-patch"], ["--export-patch="], ["--export-patch", "file"],
+                     ["--isolated", "--export-patch=p", "--export-patch=q"],
                      ["--apply"], ["migrate", "true"], ["migrate", "--allow-lan"],
                      ["--gc", "true"], ["-v", "data:/tmp", "--gc"]]:
             log.write_text("")
