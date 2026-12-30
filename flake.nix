@@ -41,6 +41,10 @@
     let
       cacheData = import ./nix/caches.nix;
       variants = builtins.fromJSON (builtins.readFile ./nix/variants.json);
+      pinned =
+        ref:
+        builtins.isString ref
+        && builtins.match "[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}" ref != null;
       # The first publication supplies the pins for the launchers in a
       # separate, reviewable change.  Archive builds are independent of it.
       registry =
@@ -50,6 +54,15 @@
           in
           assert builtins.match "[0-9a-f]{40}" release.source != null;
           assert builtins.attrNames release.images == builtins.sort builtins.lessThan variants;
+          assert builtins.all (
+            refs:
+            builtins.attrNames refs == [
+              "aarch64-linux"
+              "index"
+              "x86_64-linux"
+            ]
+            && builtins.all pinned (builtins.attrValues refs)
+          ) (builtins.attrValues release.images);
           release.images
         else
           { };
@@ -66,12 +79,7 @@
           extraContainerModules ? [ ],
         }:
         assert builtins.elem variant variants;
-        assert
-          registryImage == null
-          || (
-            extraHomeManagerModules == [ ]
-            && builtins.match "[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}" registryImage != null
-          );
+        assert registryImage == null || (extraHomeManagerModules == [ ] && pinned registryImage);
         let
           # The container image and everything inside it are Linux
           # derivations.  On Darwin they are built for the matching Linux

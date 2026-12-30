@@ -64,6 +64,54 @@ Moving or renaming a host directory gives it a new container path.  Saved sessio
 
 The flake reads the `mjaskelioff-botille` cache and upstream binary caches when `accept-flake-config = true` is set in your Nix config.  A fork-specific image must also be built and cached, or built inside the Podman VM on macOS.  Selecting a GitHub fork does not select a different binary cache.  This fork is based on [delirium-systems/botille](https://github.com/delirium-systems/botille).
 
+### Image selection
+
+The default launcher uses the full Nix archive and starts a shell.  Each
+of `claude`, `codex`, `gemini`, `copilot`, `opencode` and `pi` also has a
+smaller image with the common development tools and just that agent.
+Claude and the full image include Serena and `claude-yolo`.  The project
+home, store, workspace and network options work the same way across images.
+
+From a checkout of this flake, choose an app as follows.  The registry
+apps are available once a successful [publication](#ci-image-publication)
+has supplied `nix/images.json`.  Check `nix flake show` for the apps
+available at a given revision.
+
+| App | Image source | Default command |
+| --- | --- | --- |
+| `nix run .` or `nix run .#full` | Nix archive | Bash |
+| `nix run .#codex` | Nix archive | Codex |
+| `nix run .#registry-full` | Pinned registry digest | Bash |
+| `nix run .#registry-codex` | Pinned registry digest | Codex |
+
+Substitute any of the other five agent names for `codex`.  Agent apps
+supply the executable.  Use a second `--` to pass options that Botille
+would otherwise consume.  For example, the following commands inspect the
+version with no container network and select the Codex profile `review`.
+
+```sh
+nix run .#codex -- --network offline -- --version
+nix run .#registry-codex -- --read-only -- -p review
+```
+
+Registry apps read the Linux architecture's digest from `nix/images.json`.
+An uncached image needs host network access to GHCR.  For a private package
+use `podman login ghcr.io` on the host with an account that can read it.
+The launcher checks the local digest and platform on every start.  After
+Nix and Podman have cached their inputs, retry with
+`nix run --offline .#registry-codex -- --network offline -- --version`.
+An unavailable or mismatched digest stops the launch.  To roll back, use the
+previous flake revision with its original pins or select the archive app.
+The [image measurements](docs/image-sizes.md) give sizes and startup times.
+
+To build an archive, use `nix build .#container-codex` on Linux.  On Apple
+silicon run `bash scripts/mac-build-image.sh . codex` and import the path
+it prints.  Omitting the variant builds the full image.  Wrapper flakes
+can pass `variant = "codex";` to `lib.mkBotille` or `lib.mkApp`.  For a
+registry app also pass `registryImage` with the platform-specific reference
+including `@sha256:` and its 64 hex digits.  A custom Home Manager module
+changes the image and requires the archive route.
+
 ### Shell alias
 
 ```sh
@@ -428,7 +476,7 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
    podman machine start
    ```
 
-2. Let Nix substitute the image.  The image is a Linux derivation that a Mac cannot build, so it must come from the binary cache.  Either add yourself to `trusted-users` in `/etc/nix/nix.conf` (then restart the nix daemon) and run with `--accept-flake-config`, or add the substituters and keys from `nix/caches.nix` to `/etc/nix/nix.conf` directly.
+2. For registry apps, Podman pulls the pinned Linux image.  For archive apps, let Nix substitute the Linux image or build it in the VM.  Either add yourself to `trusted-users` in `/etc/nix/nix.conf` (then restart the nix daemon) and run with `--accept-flake-config`, or add the substituters and keys from `nix/caches.nix` to `/etc/nix/nix.conf` directly.
 
 3. Run botille from a project directory under `/Users` — the podman machine only shares `/Users`, `/private`, `/tmp`, `/var/folders`, and `/Volumes` with the VM.
 
@@ -439,11 +487,11 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 ### macOS limitations
 
 - Filtered networking requires a running rootless Podman machine and SSH access through `podman machine ssh`.  Botille checks the selected connection against the machine before installing rules.  An arbitrary remote Podman socket cannot provide this check.
-- **Images missing from the cache need a Linux build.**  A Mac cannot build Linux derivations natively.  Custom images need cache publication or a build in the Podman VM.  `scripts/mac-build-image.sh` builds the image inside the podman machine and prints the (sudo) command that imports it into the host store.
+- **Archives missing from the cache need a Linux build**.  A Mac cannot build Linux derivations natively.  Custom images need cache publication or a build in the Podman VM.  `scripts/mac-build-image.sh` builds the image inside the podman machine and prints the (sudo) command that imports it into the host store.
 
 ## ⚙️ How it works
 
-1. **Launcher** checks the selected Podman backend for the image’s immutable tag and loads it if absent.  Pruning images or resetting the machine is handled on the next launch.
+1. **Launcher** checks the selected Podman backend and loads the archive or pulls the pinned digest if absent.  Pruning images or resetting the machine is handled on the next launch.
 2. **Network setup** creates the requested network and verifies any filter on the Linux backend before starting the command.  See [network policy](#network-policy).
 3. **Entrypoint** serializes image updates, copies missing store paths, adds their registrations to the existing database, retains a GC root for each image version, and runs home-manager activation
 4. **Container starts** with your project at `/work/<name>-<hash>`, tools on `$PATH` and DNS set by the selected policy.
@@ -475,7 +523,7 @@ roots.  The first launch of a project or identity copies the image store
 and may use several GiB.  Development dependencies can also be duplicated.
 Removing a checkout does not remove its volumes.
 
-Botille keeps the current Podman image and the previous version for rollback.  It removes older tracked tags only after checking that their image IDs still match and no running or stopped container uses them.  On the first launch with this feature, Botille can recognize one previous version in the default store.  If several older versions are present, it leaves them alone.
+Botille tracks each variant separately.  It leaves registry images in Podman and keeps the current and previous archive tags for rollback.  It removes older tracked tags only after checking that their image IDs still match and no running or stopped container uses them.  On the first launch with this feature, Botille can recognize one previous version in the default store.  If several older versions are present, it leaves them alone.
 
 The launcher tries to collect the Nix store on an image change and whenever Podman has less than **30 GiB** free.  Set `BOTILLE_MIN_FREE_GIB` on the host to change the threshold.  Zero disables the low-space trigger.  If another container uses the named store volume, Botille retries on a later launch.  Collection releases older image roots and removes unrooted paths, including some development dependencies.  Later builds may need to download them again.  Nix keeps packages referenced by installed profiles.
 
@@ -485,7 +533,7 @@ To collect the current project's store, close its other sessions and run
 
 On macOS, if space is low and the selected rootless VM can write to the Mac's `/private/tmp`, Botille expands the archive there and uses that directory for Podman's temporary files.  The VM still needs room for the installed image and new Nix store paths.
 
-After a successful export, `scripts/mac-build-image.sh` trims the separate `botille-build` store towards **10 GiB**.  Set `BOTILLE_BUILD_CACHE_GIB` to change this target.  The last exported archive and other rooted paths stay available even if they exceed the target.  The host's `.botille-image-cache` is separate and can be deleted after import.
+After a successful export, `scripts/mac-build-image.sh` trims the separate `botille-build` store towards **10 GiB**.  Set `BOTILLE_BUILD_CACHE_GIB` to change this target.  The last exported archive of each variant and other rooted paths stay available even if they exceed the target.  The host's `.botille-image-cache` is separate and can be deleted after import.
 
 ## 🛡️ Security
 
@@ -506,6 +554,27 @@ See [DESIGN.md](DESIGN.md) for the full threat model.
 - **Old volumes**.  Keep `botille-home` and `botille-nix` for rollback.  Check the exact project and identity before removing any named volume.
 
 ## CI image publication
+
+The **Publish images** workflow runs on manual dispatch or a branch
+push whose head commit message contains `[publish-images]`.  It builds
+each variant on native AMD64 and ARM64 runners.  It tests the archive
+offline, pushes to `ghcr.io/<owner>/<repository>`, verifies each returned
+digest, pulls by digest and repeats the offline test.  Each
+`<variant>-<commit>` tag names an index checked against the two platform
+manifests.  The workflow also tests the candidate pins through the
+Codex and full launchers on both platforms.
+
+Select a successful run of the intended revision in this repository.
+Run `python3 scripts/pin-images.py RUN_ID` with GitHub CLI authenticated.
+It downloads the `image-release` artifact, checks the workflow, source
+revision, repository, variants and digest format and writes
+`nix/images.json`.  Review the diff and commit the pins separately.
+For the size and timing data, download the same artifact with
+`gh run download RUN_ID -n image-release -D RELEASE_DIR` and open
+`measurements.json`.  Registry updates are independent of weekly lockfile
+updates.  A pin can refer to an earlier lockfile.
+
+### Nix archives
 
 The check workflow builds both Linux architectures.  The automatic lockfile update publishes its commit only after checks and explicit Cachix uploads succeed for both images; it does not depend on a subsequent push workflow.
 
