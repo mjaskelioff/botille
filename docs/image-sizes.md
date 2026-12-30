@@ -73,6 +73,29 @@ publication workflow also records the compressed layer and config bytes,
 cold pull time, peak space during pull and warm startup after a digest
 pull on native runners in `measurements.json`.
 
+## GHCR pulls on native Linux runners
+
+The [publication run](https://github.com/mjaskelioff/botille/actions/runs/52836796920)
+tested the [pinned images](../nix/images.json) on both architectures.
+Each entry gives **ARM64 / AMD64**.  The Codex image saved about 49%
+of the full download on both platforms.
+
+| Image | Download (MB) | Peak (GB) | Pull (s) | Warm (s) |
+| --- | ---: | ---: | ---: | ---: |
+| full | 1,650 / 1,678 | 6.70 / 6.64 | 49.97 / 51.56 | 0.21 / 0.52 |
+| claude | 948 / 962 | 3.81 / 3.71 | 29.14 / 27.84 | 1.03 / 0.78 |
+| codex | 838 / 857 | 3.48 / 3.42 | 28.05 / 42.35 | 0.79 / 0.17 |
+| gemini | 751 / 769 | 3.66 / 3.61 | 26.64 / 33.45 | 3.39 / 3.93 |
+| copilot | 810 / 833 | 3.25 / 3.21 | 22.43 / 25.23 | 0.88 / 0.26 |
+| opencode | 773 / 791 | 3.11 / 3.07 | 23.33 / 26.64 | 1.06 / 0.67 |
+| pi | 695 / 711 | 2.89 / 2.84 | 21.43 / 28.64 | 1.12 / 0.91 |
+
+Download sums the compressed layer sizes and the image configuration
+from the platform manifest.  Peak measures the drop in free space during
+`podman pull` after removing the locally imported image.  Warm times
+the second offline start after that pull.  Each cell reports one
+observation per runner.  Network and disk performance vary between runs.
+
 ## Restart and rollback
 
 A separate test pushed the ARM64 Codex image to a registry bound to

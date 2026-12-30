@@ -78,9 +78,9 @@ Claude and the full image include Serena and `claude-yolo`.  The project
 home, store, workspace and network options work the same way across images.
 
 From a checkout of this flake, choose an app as follows.  The registry
-apps are available once a successful [publication](#ci-image-publication)
-has supplied `nix/images.json`.  Check `nix flake show` for the apps
-available at a given revision.
+apps use the [verified image digests](nix/images.json) from the
+[publication workflow](#ci-image-publication).  Check `nix flake show`
+for the apps available at a given revision.
 
 | App | Image source | Default command |
 | --- | --- | --- |
