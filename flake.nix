@@ -70,8 +70,6 @@
                 config.allowUnfree = true;
               };
 
-          isDarwin = hostPkgs.stdenv.hostPlatform.isDarwin;
-
           home = "/home/user";
 
           containerConfig =
@@ -158,12 +156,30 @@
               ;
           };
 
-          # The firewall hook scripts run on the container host.  On Darwin
-          # that host is the podman machine VM, which cannot see the Mac's
-          # Nix store, so the hooks are skipped there (see launcher.nix).
           launcher = import ./nix/launcher.nix {
             pkgs = hostPkgs;
             inherit container podmanFlags;
+            networkConfig = {
+              inherit (containerConfig)
+                networkPolicy
+                network
+                dns
+                hostPorts
+                allowedEndpoints
+                ports
+                ;
+              # Raw Podman options can replace the network or add privileges.
+              compatible =
+                containerConfig.capabilities.NET_ADMIN == false
+                && containerConfig.capabilities.NET_RAW == false
+                && !(containerConfig.environment ? BOTILLE_NETWORK)
+                && !(containerConfig.environment ? BOTILLE_NETNS)
+                && builtins.all (
+                  flag:
+                  flag == "--passwd=false"
+                  || builtins.match "--(memory|cpus|cpu-quota|cpu-period)=[0-9.]+[a-zA-Z]*" flag != null
+                ) containerConfig.extraOptions;
+            };
             # Raw options can add mounts or bypass the entrypoint.
             allowProtected =
               containerConfig.volumes == [ ]
@@ -172,8 +188,7 @@
               && builtins.all (
                 cap: cap == "SYS_ADMIN" || containerConfig.capabilities.${cap} != true
               ) (builtins.attrNames containerConfig.capabilities);
-            hooksDir = if isDarwin then null else (import ./nix/firewall.nix { inherit pkgs; }).hooksDir;
-            inherit (containerConfig) hostPorts allowLan resourceProfile volumePrefix;
+            inherit (containerConfig) resourceProfile volumePrefix;
           };
 
         in

@@ -14,8 +14,6 @@ cfg:
 concatLists [
   [
     "--log-driver=${escapeShellArg cfg.logDriver}"
-    "--network"
-    (escapeShellArg cfg.network)
   ]
   (concatLists (
     map (v: [
@@ -24,22 +22,10 @@ concatLists [
     ]) cfg.volumes
   ))
   (concatLists (
-    map (p: [
-      "-p"
-      (escapeShellArg p)
-    ]) cfg.ports
-  ))
-  (concatLists (
     mapAttrsToList (k: v: [
       "-e"
       (escapeShellArg "${k}=${v}")
     ]) cfg.environment
-  ))
-  (concatLists (
-    map (d: [
-      "--dns"
-      (escapeShellArg d)
-    ]) cfg.dns
   ))
   (map (k: "--cap-add=${escapeShellArg k}") (builtins.attrNames (capAdds cfg.capabilities)))
   (map (k: "--cap-drop=${escapeShellArg k}") (builtins.attrNames (capDrops cfg.capabilities)))

@@ -61,10 +61,7 @@ def check_storage(source):
 
 def podman():
     args = sys.argv[2:]
-    hooks = args[:1] == ["--hooks-dir"]
-    if hooks:
-        args = args[2:]
-    record = {"args": args, "hooks": hooks}
+    record = {"args": args}
     image = Path(os.environ["TEST_PODMAN_IMAGE"])
     status = 0
     if args == ["info", "--format=json"]:
@@ -168,8 +165,7 @@ def check(launcher, mock_bin, platform):
                        and r["args"][0] not in ("system", "info")]
             call = records[-1]
             assert call["args"][0] == "run", records
-            assert call["hooks"] == (platform == "linux"), call
-            assert ("LAN blocking is unavailable on macOS" in result.stderr) == (platform == "darwin")
+            assert "--hooks-dir" not in call["args"]
             return call, records
 
         def value(args, flag):
@@ -212,6 +208,7 @@ def check(launcher, mock_bin, platform):
         args = call["args"]
         assert value(args, "--entrypoint") == "/bin/bash"
         assert value(args, "--network") == "pasta:-4,--map-gw"
+        assert "BOTILLE_NETWORK=unrestricted" in args
         workdir = value(args, "-w")
         assert re.fullmatch(r"/work/same-name-[0-9a-f]{16}", workdir), workdir
         assert f"{first.resolve()}:{workdir}" in args
@@ -335,13 +332,19 @@ def check(launcher, mock_bin, platform):
         assert command(call["args"]) == ["codex", "--identity", "mine"]
 
         forwarded = ["codex", "-p", "review", "--port", "literal", "--allow-lan", "-v", "data",
-                     "--isolated", "--read-only", "--export-patch", "pass-through"]
+                     "--isolated", "--read-only", "--export-patch", "pass-through",
+                     "--network", "restricted", "--allow-endpoint", "example.com:80"]
         call, _ = run(first, "-p", "127.0.0.1:8000:8000", "--devshell",
-                      "--volume", "/tmp/a b:/data:ro", "--host-port", "8080", *forwarded)
+                      "--volume", "/tmp/a b:/data:ro", "--allow-lan", *forwarded)
         assert command(call["args"]) == forwarded
         assert value(call["args"], "-p") == "127.0.0.1:8000:8000"
         assert "/tmp/a b:/data:ro" in call["args"]
         assert "BOTILLE_DEVSHELL=1" in call["args"]
+        call, _ = run(first, "--network", "offline", *forwarded)
+        assert value(call["args"], "--network") == "none"
+        assert "--http-proxy=false" in call["args"] and "--dns" not in call["args"]
+        assert "BOTILLE_NETWORK=offline" in call["args"]
+        assert command(call["args"]) == forwarded
         call, _ = run(first, "--", *forwarded,
                       env_extra={"TERM_PROGRAM": "terminal -v /host:/data", "TZ": "UTC -v /a:/b"})
         assert command(call["args"]) == forwarded
@@ -384,6 +387,9 @@ def check(launcher, mock_bin, platform):
         # call: the image must not be removed and reloaded over a typo.
         cold = dict(env, XDG_STATE_HOME=str(root / "cold-state"))
         for args in [["--port"], ["--volume"], ["--host-port", "invalid"], ["--profile"],
+                     ["--network"], ["--network=public"], ["--network=restricted"],
+                     ["--network=offline", "--allow-lan"], ["--network=offline", "-p", "80"],
+                     ["--network=offline", "--host-port=80"], ["--allow-endpoint=1.1.1.1:443"],
                      ["--profile="], ["--profile", "invalid"], ["status", "codex"],
                      ["--profile", "review", "--gc"], ["--identity"], ["--identity=codex:../bad"],
                      ["--identity", "unknown:work"], ["--identity", "codex:one", "--identity=pi:two"],

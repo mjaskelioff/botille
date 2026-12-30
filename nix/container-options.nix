@@ -45,10 +45,34 @@ in
       description = "Enable direnv integration inside the container (sets BOTILLE_DEVSHELL=1).";
     };
 
+    networkPolicy = mkOption {
+      type = types.enum [
+        "offline"
+        "internet"
+        "restricted"
+        "unrestricted"
+      ];
+      default =
+        if config.network == "none" then
+          "offline"
+        else if config.allowLan then
+          "unrestricted"
+        else
+          "internet";
+      description = "Session network policy.  The launcher can override it with --network.";
+    };
+
+    allowedEndpoints = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Public IPv4:TCP-port destinations for restricted sessions.";
+      example = [ "1.1.1.1:443" ];
+    };
+
     allowLan = mkOption {
       type = types.bool;
       default = false;
-      description = "Disable the network firewall, allowing the container to reach LAN addresses.";
+      description = "Legacy shorthand for networkPolicy = \"unrestricted\".";
     };
 
     hostPorts = mkOption {
@@ -90,7 +114,7 @@ in
     network = mkOption {
       type = types.str;
       default = "";
-      description = "Network mode for the container.";
+      description = "Podman transport.  Use networkPolicy to select the access policy.";
     };
 
     capabilities = mkOption {

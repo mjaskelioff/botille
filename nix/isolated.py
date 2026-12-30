@@ -96,8 +96,7 @@ def run(script, image, source, workdir, patch, memory, cpus, *command):
             ["podman", "inspect", "--format", "{{json .Mounts}}", name]))
         [volume] = [m["Name"] for m in mounts
                     if m["Destination"] == "/snapshot" and m["Type"] == "volume"]
-        # Keep Linux's --hooks-dir before 'run'.  The session receives only
-        # the workspace volume, never the source or the export destination.
+        # Only the copy is mounted in the session.
         args = list(command)
         pos = args.index("run") + 1
         session_name = "botille-session-" + uuid.uuid4().hex

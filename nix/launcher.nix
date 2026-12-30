@@ -1,10 +1,15 @@
 {
   pkgs,
   container,
-  hooksDir,
   podmanFlags,
-  hostPorts ? [ ],
-  allowLan ? false,
+  networkConfig,
+  linuxTools ? [
+    pkgs.util-linux
+    pkgs.nftables
+    pkgs.iproute2
+    pkgs.coreutils
+    pkgs.bash
+  ],
   allowProtected ? false,
   resourceProfile ? "standard",
   volumePrefix ? "botille",
@@ -14,18 +19,13 @@ let
   inherit (pkgs.lib) optionals optionalString;
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   staticFlags = builtins.concatStringsSep " \\\n      " podmanFlags;
-  hostPortsInit = builtins.concatStringsSep " " (map toString hostPorts);
-  allowLanInit = if allowLan then "true" else "false";
-  # On Darwin the hooks are skipped entirely: podman-remote has no
-  # --hooks-dir, and the hook scripts live in the Mac's Nix store, which
-  # the podman machine VM cannot see.
-  hooksFlag = optionalString (hooksDir != null) ''--hooks-dir "${hooksDir}"'';
+  networkDefaults = pkgs.lib.escapeShellArg (builtins.toJSON networkConfig);
 in
 pkgs.writeShellApplication {
   name = "botille-run";
   # On Darwin, podman must come from the host: the client has to match the
   # podman machine's server version, and the machine is managed outside Nix.
-  runtimeInputs = optionals (!isDarwin) [ pkgs.podman ];
+  runtimeInputs = optionals (!isDarwin) ([ pkgs.podman ] ++ linuxTools);
   text = ''
     # Use the physical host path so symlink aliases share a workspace.
     # The digest distinguishes checkouts with the same directory name.
@@ -81,7 +81,8 @@ pkgs.writeShellApplication {
     # Runtime flags — these layer on top of the declarative config.
     # Parse before loading the image so a bad flag fails fast, without
     # first removing and reloading the image.
-    allow_lan=${allowLanInit}
+    network=(${pkgs.python3}/bin/python3 -I ${./network.py})
+    net_options=()
     devshell=false
     workspace=direct
     patch=""
@@ -90,8 +91,6 @@ pkgs.writeShellApplication {
     share_instructions=false
     identity=""
     identity_words=0
-    port_flags=()
-    host_ports=(${hostPortsInit})
     volume_flags=()
     container_args=()
     collect=false
@@ -174,8 +173,18 @@ pkgs.writeShellApplication {
           collect=true
           shift
           ;;
-        --allow-lan)
-          allow_lan=true
+        --network|--allow-endpoint|--host-port|--port|-p)
+          if [ $# -lt 2 ]; then
+            echo "botille: $1 requires an argument" >&2
+            exit 1
+          fi
+          option=$1
+          if [ "$option" = -p ]; then option=--port; fi
+          net_options+=("$option=$2")
+          shift 2
+          ;;
+        --network=*|--allow-endpoint=*|--host-port=*|--port=*|--allow-lan)
+          net_options+=("$1")
           shift
           ;;
         --devshell)
@@ -194,18 +203,6 @@ pkgs.writeShellApplication {
           share_memory=true
           shift
           ;;
-        -p|--port)
-          if [ $# -lt 2 ]; then
-            echo "botille: $1 requires an argument (e.g. --port 3000)" >&2
-            exit 1
-          fi
-          port_flags+=("-p" "$2")
-          shift 2
-          ;;
-        --port=*)
-          port_flags+=("-p" "''${1#--port=}")
-          shift
-          ;;
         -v|--volume)
           if [ $# -lt 2 ]; then
             echo "botille: $1 requires an argument (e.g. -v /host/path:/container/path)" >&2
@@ -216,27 +213,6 @@ pkgs.writeShellApplication {
           ;;
         --volume=*)
           volume_flags+=("-v" "''${1#--volume=}")
-          shift
-          ;;
-        --host-port)
-          if [ $# -lt 2 ]; then
-            echo "botille: $1 requires a port number (e.g. --host-port 8080)" >&2
-            exit 1
-          fi
-          if ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -lt 1 ] || [ "$2" -gt 65535 ]; then
-            echo "botille: invalid port: $2 (must be 1-65535)" >&2
-            exit 1
-          fi
-          host_ports+=("$2")
-          shift 2
-          ;;
-        --host-port=*)
-          _hp="''${1#--host-port=}"
-          if ! [[ "$_hp" =~ ^[0-9]+$ ]] || [ "$_hp" -lt 1 ] || [ "$_hp" -gt 65535 ]; then
-            echo "botille: invalid port: $_hp (must be 1-65535)" >&2
-            exit 1
-          fi
-          host_ports+=("$_hp")
           shift
           ;;
         --)
@@ -284,8 +260,6 @@ pkgs.writeShellApplication {
     project_store="$prefix-nix-$key"
     custom_home=false
     custom_store=false
-    # Commas separate pasta options within one --network argument.
-    # shellcheck disable=SC2054
     static_flags=(${staticFlags})
     mount_specs=("''${static_flags[@]}" "''${volume_flags[@]}")
     for ((i=0; i+1<''${#mount_specs[@]}; i++)); do
@@ -313,7 +287,9 @@ pkgs.writeShellApplication {
       fi
     fi
     resource_flags=()
+    policy=""
     if [ "$collect" != true ]; then
+      policy=$("''${network[@]}" plan ${networkDefaults} "''${net_options[@]}")
       limits=$("''${resources[@]}" limits "$profile")
       read -r memory cpus <<< "$limits"
       if [ "$memory" -gt 0 ]; then
@@ -389,31 +365,6 @@ pkgs.writeShellApplication {
         ''
     }
 
-    ${
-      if isDarwin then
-        ''
-          lan_annotation=""
-          host_port_annotation=""
-          if [ "$allow_lan" != true ]; then
-            echo "botille: warning: LAN blocking is unavailable on macOS (the firewall hooks are Linux-only); the container can reach your LAN" >&2
-          fi
-          if [ ''${#host_ports[@]} -gt 0 ]; then
-            echo "botille: note: --host-port has no effect on macOS; services on the Mac are reachable at host.containers.internal" >&2
-          fi
-        ''
-      else
-        ''
-          lan_annotation="--annotation io.botille.block-lan=true"
-          if [ "$allow_lan" = true ]; then
-            lan_annotation=""
-          fi
-          host_port_annotation=""
-          if [ ''${#host_ports[@]} -gt 0 ]; then
-            host_port_list=$(IFS=,; echo "''${host_ports[*]}")
-            host_port_annotation="--annotation io.botille.allow-host-tcp=$host_port_list"
-          fi
-        ''
-    }
     if [ -n "$tz_env" ]; then
       terminal_flags+=(-e "TZ=$tz_env")
     fi
@@ -479,15 +430,12 @@ pkgs.writeShellApplication {
       volume_flags+=(-v "$host_workdir:$container_workdir")
     fi
     # Podman owns cleanup even when the client loses its connection.
-    # shellcheck disable=SC2086
-    exec "''${runner[@]}" ${hooksFlag} run --rm \
+    exec "''${network[@]}" run "$policy" "$image" ${./storage.py} \
+      "''${#runner[@]}" "''${runner[@]}" run --rm \
       "''${static_flags[@]}" \
       "''${resource_flags[@]}" \
       "''${tty_flags[@]}" \
-      $lan_annotation \
-      $host_port_annotation \
       "''${terminal_flags[@]}" \
-      "''${port_flags[@]}" \
       "''${volume_flags[@]}" \
       --pull=never \
       --detach-keys="" \

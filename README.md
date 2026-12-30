@@ -2,7 +2,7 @@
 
 **Bot** + Bas**tille** — a prison for your AI agent.
 
-Run coding agents inside a rootless Podman container.  Linux blocks LAN access by default; macOS currently allows LAN access.  The image and launcher are defined in a Nix flake.  See [DESIGN.md](DESIGN.md) for architecture details.
+Run coding agents inside a rootless Podman container.  Linux and macOS block LAN access by default.  The image and launcher are defined in a Nix flake.  See [DESIGN.md](DESIGN.md) for architecture details.
 
 ## 📋 Prerequisites
 
@@ -15,7 +15,7 @@ Run coding agents inside a rootless Podman container.  Linux blocks LAN access b
 
 - 📦 Builds a reproducible OCI container image with Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, Pi, Nix, git, and common dev tools
 - Includes Lean’s `lean` and `lake` commands via Elan, which installs the version specified by a project’s `lean-toolchain` file on first use
-- 🌐 On Linux, blocks LAN/private network access via iptables OCI hooks; macOS has no LAN blocking
+- 🌐 Filters outbound traffic in a private Linux network namespace, including on macOS
 - 🔑 Persists credentials and Nix store across runs via named Podman volumes
 - 🧑 Runs rootless — no daemon, no root, your UID mapped into the container
 
@@ -33,7 +33,7 @@ nix run 'github:mjaskelioff/botille' -- codex
 
 # Allow access to a service on the host (e.g. llama.cpp, ollama)
 # The host service must bind to 127.0.0.1, not 0.0.0.0
-# Inside the container, find the host IP with: ip route show default | awk '{print $3}'
+# Use 10.171.0.1 on Linux or host.containers.internal on macOS
 nix run 'github:mjaskelioff/botille' -- --host-port 8080
 nix run 'github:mjaskelioff/botille' -- --host-port 8080 --host-port 11434 claude
 
@@ -70,6 +70,53 @@ The flake reads the `mjaskelioff-botille` cache and upstream binary caches when 
 alias botille="nix run 'github:mjaskelioff/botille' --"
 ```
 
+### Network policy
+
+Choose a policy before the command.  The same flags work on Linux and macOS.
+
+| `--network` | Outbound access | DNS |
+|---|---|---|
+| `internet` (default) | Public IPv4 and explicit host TCP ports | TCP and UDP port 53 to the configured public resolvers |
+| `offline` | Container loopback only | No external resolver |
+| `restricted` | Only approved IPv4 and TCP port pairs and explicit host TCP ports | No external resolver, port 53 refused |
+| `unrestricted` | The underlying Podman network, including the LAN | Podman and wrapper settings |
+
+```sh
+botille --network offline --isolated make test
+botille --network restricted --allow-endpoint 1.1.1.1:443
+botille --network restricted --host-port 11434
+botille --host-port 8080 --host-port 11434 claude
+botille --network unrestricted
+```
+
+Repeat `--allow-endpoint IPv4:PORT` to approve several public destinations.
+Use numeric addresses.  An approval covers **every service at that
+address and port**, including shared hosting, proxies and encrypted DNS.
+Check the service you approve.  For HTTPS, keep certificate verification
+and supply the site name and address to the client, for example with
+`curl --resolve`.  Address changes require a new session.
+
+`--host-port PORT` allows outbound TCP to a service on the host.  Bind the
+service to `127.0.0.1`.  Connect to `10.171.0.1` on Linux or
+`host.containers.internal` on macOS.  Botille prints the allowed address
+and ports.  In the other direction, `--port 127.0.0.1:8080:80` publishes a
+container service.  Publishing works in internet and unrestricted modes.
+
+Filtered sessions block non-loopback IPv6, private and special IPv4
+ranges, and directly attached networks identified at startup.  The
+default resolvers are `1.1.1.1` and `1.0.0.1`.  Botille disables Podman's
+automatic proxy forwarding and clears common proxy variables in every
+mode except unrestricted.  Tools can still use a proxy they can reach.
+Mounted sockets and services that relay traffic can provide other paths.
+A network policy applies to the session, including its devshell.  Host
+Nix evaluation and image downloads happen separately.
+
+If the launcher cannot install and verify the filter, it stops before
+running the command.  Check the selected rootless Podman connection and
+the Linux backend's pasta, `nsenter` and `nft` support.  On older systems
+use `--network offline` or explicitly accept LAN access with
+`--network unrestricted` (also spelled `--allow-lan`).
+
 ### Workspace modes
 
 Run Botille from the project directory.  Choose how the command can
@@ -104,8 +151,8 @@ file system monitor, and clears Claude's default project approvals and
 permission grants.  These modes reject `--devshell`, `--identity`,
 `--share-memory`, extra volumes and wrappers with raw Podman options or
 additional capabilities.  Read-only instruction sharing remains opt-in.
-The network policy is unchanged.  A command can still read secrets in
-visible files and send them over the network.
+Workspace and network choices are independent.  A command can still read
+secrets in visible files and send them to any destination it can reach.
 
 #### What the snapshot includes
 
@@ -330,7 +377,8 @@ The following wrapper exposes apps and images for each supported platform, inclu
         ];
         extraContainerModules = [
           ({ lib, ... }: {
-              resourceProfile = "standard";
+            resourceProfile = "standard";
+            networkPolicy = "internet";
             ports = [ "127.0.0.1:3000:3000" ];
             environment.MY_VAR = "hello";
             dns = lib.mkForce [ "8.8.8.8" ];
@@ -357,6 +405,15 @@ set Podman memory or CPU quotas in `extraOptions` default to `unlimited`
 so their limits remain in effect.  Avoid combining manual limits with a
 limited profile.  A launcher `--profile` overrides the wrapper's choice.
 
+Set `networkPolicy` to choose a wrapper default.  `hostPorts`, `ports` and
+`allowedEndpoints` supply per-policy defaults.  Runtime options append to
+these lists.  Offline ignores all three lists.  Restricted ignores published
+ports and internet ignores approved endpoints.  A legacy `network = "none"`
+selects offline and `allowLan = true` selects unrestricted.  Filtered
+policies require the standard pasta transport.  Protected network modes
+reject extra raw Podman options apart from the standard passwd flag and
+single-argument memory or CPU limits.
+
 Custom images usually need a build.  Linux can build them directly; macOS uses the Podman VM or a Linux builder.
 
 ## 🍎 macOS
@@ -381,16 +438,15 @@ On macOS, Podman runs Linux containers inside a lightweight VM (`podman machine`
 
 ### macOS limitations
 
-- **No LAN blocking.**  The firewall is enforced by OCI hooks that run on the container host with Nix-store binaries; on macOS the container host is the podman machine VM, which cannot see the Mac's Nix store, and the remote Podman client has no `--hooks-dir`.  The launcher prints a warning: the container can reach your LAN.  The rest of the sandbox (rootless container inside a VM, only `$PWD` bind-mounted) still applies.
-- **`--host-port` has no effect.**  There is no firewall to open, and pasta's gateway mapping points at the VM, not the Mac.  Services running on the Mac are reachable from the container at `host.containers.internal`.
+- Filtered networking requires a running rootless Podman machine and SSH access through `podman machine ssh`.  Botille checks the selected connection against the machine before installing rules.  An arbitrary remote Podman socket cannot provide this check.
 - **Images missing from the cache need a Linux build.**  A Mac cannot build Linux derivations natively.  Custom images need cache publication or a build in the Podman VM.  `scripts/mac-build-image.sh` builds the image inside the podman machine and prints the (sudo) command that imports it into the host store.
 
 ## ⚙️ How it works
 
 1. **Launcher** checks the selected Podman backend for the image’s immutable tag and loads it if absent.  Pruning images or resetting the machine is handled on the next launch.
-2. **On Linux, OCI hooks** apply iptables rules in two stages: REJECT rules blocking RFC1918, CGNAT, and link-local ranges at `createContainer` (before the process starts), then an ACCEPT rule for the container's own IP at `poststart` (so pasta can forward exposed ports). `CAP_NET_ADMIN`/`CAP_NET_RAW` are dropped so rules are immutable from inside
+2. **Network setup** creates the requested network and verifies any filter on the Linux backend before starting the command.  See [network policy](#network-policy).
 3. **Entrypoint** serializes image updates, copies missing store paths, adds their registrations to the existing database, retains a GC root for each image version, and runs home-manager activation
-4. **Container starts** with your project at `/work/<name>-<hash>`, tools on `$PATH`, DNS forced to 1.1.1.1/1.0.0.1
+4. **Container starts** with your project at `/work/<name>-<hash>`, tools on `$PATH` and DNS set by the selected policy.
 
 ### Volumes
 
@@ -433,9 +489,7 @@ After a successful export, `scripts/mac-build-image.sh` trims the separate `boti
 
 ## 🛡️ Security
 
-The primary security boundary is the **rootless Podman container**.  Direct editing gives the command write access to your checkout.  Choose a [workspace mode](#workspace-modes) before running unfamiliar code.  Explicit sharing options expose additional paths.  Linux blocks LAN/private ranges by default.  **macOS does not block LAN access**.
-`--host-port PORT` opens a surgical exception for a single TCP port on the host — the host service **must** bind to `127.0.0.1` to prevent LAN exposure.
-`--allow-lan` disables the network firewall entirely for that run — use only when needed.
+The primary security boundary is the **rootless Podman container**.  Direct editing gives the command write access to your checkout.  Choose a [workspace mode](#workspace-modes) before running unfamiliar code.  Explicit sharing options expose additional paths.  The default [network policy](#network-policy) allows public IPv4 on Linux and macOS.  Use `--network offline` when a command needs no external access.
 
 Claude Code's permission rules (`~/.claude/settings.json`) provide a secondary, **advisory** layer. `Read` denies for credential paths (`.ssh`, `.aws`, `.gnupg`, etc.) are enforced by the Read tool. `Bash` deny rules match on literal argument strings only — they do not survive shell expansion or variable indirection, so they prevent accidental access but are not a hard boundary.
 

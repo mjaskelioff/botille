@@ -138,39 +138,53 @@ volumes and publishes complete files without replacing existing ones.
 See [the migration procedure](README.md#migrating-an-existing-shared-home)
 for selection rules, limits and rollback.
 
-### 5. Network Isolation (Linux OCI Hooks)
-- Rootless Podman with pasta networking on a custom subnet (10.171.0.0/24) to avoid collisions with common LAN ranges
-- Container IP: 10.171.0.100, gateway: 10.171.0.1
-- Pasta's `--map-gw` maps the gateway address to the host's loopback — services bound to `127.0.0.1` on the host are reachable via the gateway IP from inside the container
-- Three OCI hooks enforce the firewall in stages:
-  1. **`createContainer`** — REJECT rules block all private ranges **before** the container process starts, using host-side Nix store binaries
-  2. **`poststart` (allow-self)** — an ACCEPT rule is inserted for the container's own IP (e.g. `10.171.0.100`).
-Pasta forwards exposed ports by connecting to the container's IP from within the network namespace; without this exception those SYNs hit the REJECT rules.
-Self-addressed traffic never leaves the container (equivalent to localhost), so this has no security impact.
-  3. **`poststart` (allow-host-ports)** — when `--host-port` is used, ACCEPT rules are inserted for the gateway IP on the specified TCP ports.
-The gateway is detected dynamically via `ip route show default`.
-This allows the container to reach host services without opening the LAN.
-- Blocked ranges:
-  - `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC1918)
-  - `169.254.0.0/16` (link-local)
-  - `100.64.0.0/10` (CGNAT)
-  - `fc00::/7`, `fe80::/10` (IPv6 ULA/link-local)
-- `CAP_NET_ADMIN` and `CAP_NET_RAW` are dropped — the container process cannot modify the rules
-- Public DNS forced (`--dns=1.1.1.1 --dns=1.0.0.1`) so DNS traffic bypasses private-range blocks regardless of Podman network backend
-- Hooks are annotation-gated so they only fire for botille containers
-- If the `createContainer` hook fails, container creation aborts (fail-safe)
-- Result: container can reach the public internet (Claude API) but not the LAN; rules are immutable from inside
-- Pass `--allow-lan` to the launcher to omit the annotation and skip both hooks entirely, granting full LAN access for that run
-- Pass `--host-port PORT` to allow TCP to a specific port on the host (repeatable, e.g. `--host-port 8080 --host-port 11434`).
-The host service **must** bind to `127.0.0.1`, not `0.0.0.0` — the container firewall only controls outbound traffic from the container; binding `0.0.0.0` exposes the service to the entire LAN regardless.
-- Pass `--devshell` to evaluate the project's `.envrc` (via `direnv exec`) before running the command — the agent/shell inherits the dev shell environment (e.g. `use flake` outputs)
-- Pass `--port`/`-p` to expose container ports to the host (e.g. `--port 4096:4096` for web UIs)
+### 5. Network policy
+
+The launcher validates the [policy](README.md#network-policy) before
+image preparation.  `network.py` runs offline sessions with Podman's
+`--network none` and checks that only loopback exists.  Unrestricted
+sessions use the configured Podman transport directly.
+
+Internet and restricted sessions use a short-lived container to own a
+private [pasta network](https://docs.podman.io/en/latest/markdown/podman-run.1.html#network-mode).
+It runs a fixed probe from the image with all capabilities dropped and
+no project or user volumes.  The probe reports its network namespace
+and the host alias from `/etc/hosts`, then waits on a private pipe.
+Only the owner publishes ports and sets resolvers.  The workload joins
+by the owner's full container ID after filtering succeeds.
+
+On Linux the launcher uses the local rootless Podman service.  On macOS
+it verifies the selected machine and runs the same setup through
+`podman machine ssh`.  Both use `podman unshare` and `nsenter` with the
+owner's namespace path.  The installer compares the namespace identifier
+with the probe before loading an [nftables](https://netfilter.org/projects/nftables/manpage.html)
+transaction.  It checks the output chain's default drop policy.  The
+session checks the namespace again and verifies that neither
+`NET_ADMIN` nor `NET_RAW` is in its capability bounding set before
+activating the home.  No host firewall table is changed.  The owner's
+pipe closes when the foreground command finishes.
+
+The output chain allows loopback, rejects other IPv6 destinations and
+permits replies for published services.  Explicit host TCP exceptions
+precede the IPv4 exclusions.  Linux uses pasta's gateway mapping to
+`10.171.0.1`.  On macOS the gateway belongs to the VM, so Botille uses
+the Mac address reported by the machine instead.  The exclusions cover
+[IPv4 special-purpose ranges](https://www.iana.org/assignments/iana-ipv4-special-registry/)
+and the Linux and Mac interface prefixes observed at launch.  Start a
+new session after changing networks.
+
+Internet mode allows ordinary DNS to selected resolvers and accepts
+remaining public IPv4 traffic.  Restricted mode sets a loopback resolver
+and permits only explicit public IPv4 TCP destinations or host ports.
+Endpoint checks apply to packets.  A shared address, approved proxy or
+tunnel can carry traffic for more than one service.  The rules do not
+inspect TLS or constrain Unix sockets or host-side Nix operations.
 
 ### 6. Guardrails
 - Rootless Podman — no daemon, no root privileges, runs entirely as the calling user
 - The selected `/work/<name>-<hash>` directory is read-write by default
 - The project mount exposes only the selected host directory; explicit extra mounts can expose more
-- On Linux, LAN blocked and internet allowed by default.  On macOS, LAN access is allowed.
+- The default policy allows public IPv4 and blocks LAN traffic on both platforms.
 
 ## Interface
 
@@ -210,7 +224,7 @@ On Darwin the flake builds the same Linux image for the matching architecture (`
 
 Differences from Linux, all confined to `flake.nix` (host/container package set split) and `nix/launcher.nix`:
 
-- The firewall OCI hooks are skipped: they run on the container host with Nix-store binaries, and the VM cannot see the Mac's Nix store; the remote Podman client has no `--hooks-dir` either.  The launcher warns that the LAN is reachable.  `--host-port` is accepted but has no effect; the Mac is reachable from the container at `host.containers.internal`.
+- Filtered networking uses the selected rootless Podman machine's Linux tools.  The host forwards no Nix store binaries to the VM.
 - The launcher checks for a running podman machine and warns when `$PWD` is outside the VM's shared directories (`/Users`, `/private`, `/tmp`, `/var/folders`, `/Volumes`).
 - `/etc/localtime` is not bind-mounted (bind sources resolve inside the VM); the launcher derives `TZ` from the Mac's `/etc/localtime` symlink instead.
 
@@ -238,7 +252,7 @@ flake.nix                 → thin orchestrator wiring modules together
 │   ├── init-store.sh     → serialized store copying and registration
 │   ├── entrypoint.sh     → container entrypoint (standalone shell script)
 │   ├── entrypoint.nix    → builds entrypoint via replaceVarsWith
-│   ├── firewall.nix      → OCI hook: iptables LAN-blocking script
+│   ├── network.py        → policy validation and Linux namespace setup
 │   ├── container.nix     → OCI image (dockerTools.buildLayeredImage)
 │   ├── launcher.nix      → launcher options and session startup
 │   ├── isolated.py       → workspace lifetime and patch publication
@@ -262,16 +276,15 @@ flake.nix                 → thin orchestrator wiring modules together
 1. User runs `nix run 'github:mjaskelioff/botille'`
 2. Nix builds the launcher script (which depends on the container image, so both are built/cached)
 3. The launcher checks storage, loads a missing image and runs any due maintenance
-4. Script runs container with:
+4. The launcher prepares the selected network and starts the container with the following settings
    - Physical host `$PWD` → `/work/<name>-<hash>` bind mount
    - `botille-home-<key>` volume → `/home/user`
    - `botille-nix-<key>` volume → `/var/nix-store` (bind-mounted over `/nix` by entrypoint)
    - `--userns=keep-id` to map host UID into container
-   - `--network pasta:--map-gw,...` with custom subnet (10.171.0.0/24)
+   - The filtered network by default
    - Standard input attached (`-i`); a TTY is added (`-t`) when both stdin and stdout are terminals
-5. OCI `createContainer` hook fires, applying iptables REJECT rules for all private ranges using host-side binaries
-6. Podman drops `CAP_NET_ADMIN`/`NET_RAW` and starts the container process
-6b. OCI `poststart` hooks fire: ACCEPT rule for the container's own IP (enables pasta port forwarding), and if `--host-port` was used, ACCEPT rules for the gateway on those TCP ports
+5. Podman drops `CAP_NET_ADMIN` and `CAP_NET_RAW` and starts the container process
+6. The session script verifies the network and resource limits
 7. Entrypoint serializes store updates, adds registrations without deleting the database, and pins the image version
 8. User lands in a shell with `claude`, `codex`, `gemini`, `copilot`, `opencode`, `pi`, `nix`, `git` on `$PATH`, working dir `/work/<name>-<hash>`
 9. On exit, file changes persist in host `cwd`; home directory and nix store persist in volumes

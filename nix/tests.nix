@@ -48,12 +48,21 @@ let
       };
       container = pkgs.writeText "mock-botille-image" "archive";
       image = "botille:mock-image";
-      hooksDir = if isDarwin then null else "/mock/hooks";
+      linuxTools = [ ];
+      networkConfig = {
+        # Recording tests have no network namespace.  Exercise the
+        # filtered policies with the real backend in the VM below.
+        networkPolicy = "unrestricted";
+        network = "pasta:-4,--map-gw";
+        dns = [ "1.1.1.1" ];
+        hostPorts = [ ];
+        ports = [ ];
+        allowedEndpoints = [ ];
+        compatible = true;
+      };
       podmanFlags = [
         "-v"
         "test-store:/var/nix-store"
-        "--network"
-        "pasta:-4,--map-gw"
       ];
     };
 
@@ -67,6 +76,7 @@ let
 in
 {
   launcher-args = pkgs.runCommand "botille-launcher-tests" { } ''
+    ${pkgs.python3}/bin/python3 ${./test-network.py} --unit ${./network.py}
     ${pkgs.python3}/bin/python3 ${./test-homes.py} --helper ${./home-state.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} --storage ${./storage.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher false)} ${mockPodman}/bin linux
@@ -93,6 +103,10 @@ in
     name = "botille-ai-tools";
     nodes.machine = {
       environment.systemPackages = [ pkgs.git ];
+      boot.kernelModules = [
+        "nf_tables"
+        "nft_reject_inet"
+      ];
       virtualisation = {
         podman.enable = true;
         diskSize = 65536;
@@ -155,6 +169,10 @@ in
 
       with subtest("read-only and isolated workspaces"):
           machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-workspaces.py} ${pkgs.lib.getExe launcher}")})
+
+      with subtest("network policies, host services and IPv6"):
+          # The build sandbox has no upstream DNS or internet connection.
+          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-network.py} ${pkgs.lib.getExe launcher} ''")})
 
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'
