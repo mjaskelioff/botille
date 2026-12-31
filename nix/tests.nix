@@ -29,9 +29,6 @@ let
     }
   ];
 
-  runAs =
-    cmd: "su -l ${testUser} -c ${pkgs.lib.escapeShellArg "cd /home/${testUser}/project && ${cmd}"}";
-
   mockPodman = pkgs.writeShellScriptBin "podman" ''
     exec ${pkgs.python3}/bin/python3 ${./test-launcher.py} --podman "$@"
   '';
@@ -128,7 +125,7 @@ let
   subtestScript = builtins.concatStringsSep "\n" (
     map (t: ''
       with subtest("${t.name}"):
-          output = machine.succeed(${builtins.toJSON (runAs "${pkgs.lib.getExe launcher} ${t.bin} --version")})
+          output = launch("${t.bin} --version")
           print(f"${t.name}: {output.strip()}")
     '') tools
   );
@@ -177,6 +174,7 @@ in
       };
       users.users.${testUser} = {
         isNormalUser = true;
+        linger = true;
         extraGroups = [ "podman" ];
         subUidRanges = [
           {
@@ -193,19 +191,40 @@ in
       };
     };
     testScript = ''
+      import json
+      import shlex
+
       machine.wait_for_unit("default.target")
+      uid = machine.succeed("id -u ${testUser}").strip()
+      runtime = f"/run/user/{uid}"
+      machine.wait_for_unit(f"user@{uid}.service")
+      machine.wait_for_file(f"{runtime}/bus")
       machine.succeed("mkdir -p /home/${testUser}/project /home/${testUser}/other/project")
       machine.succeed("chown -R ${testUser}:users /home/${testUser}/project /home/${testUser}/other")
 
-      ${subtestScript}
-
-      import shlex
       launcher = "${pkgs.lib.getExe launcher}"
 
+      # A plain su from the test driver stays in system.slice.  Run each
+      # command under the user's manager so Podman can create limited scopes.
+      def run_as_user(command: str, project: str = "/home/${testUser}/project") -> str:
+          service = shlex.join([
+              "env", f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+              "systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
+              "--expand-environment=no", "--working-directory=" + project,
+              "/run/current-system/sw/bin/bash", "-lc", command,
+          ])
+          return machine.succeed("su -l ${testUser} -c " + shlex.quote(service))
+
       def launch(command: str, project: str = "/home/${testUser}/project") -> str:
-          return machine.succeed("su -l ${testUser} -c " + shlex.quote(
-              "cd " + shlex.quote(project) + " && " + launcher + " " + command
-          ))
+          return run_as_user(launcher + " " + command, project)
+
+      with subtest("rootless Podman with delegated CPU and memory controllers"):
+          host = json.loads(run_as_user("podman info --format=json"))["host"]
+          assert host["security"]["rootless"], host["security"]
+          assert host["cgroupManager"] == "systemd", host["cgroupManager"]
+          assert {"cpu", "memory"}.issubset(host["cgroupControllers"]), host["cgroupControllers"]
+
+      ${subtestScript}
 
       with subtest("persistent project identity"):
           first = launch("pwd").strip()
@@ -221,21 +240,21 @@ in
           launch("bash -c 'test $(cat ~/.codex/botille-test-state) = persisted'")
 
       with subtest("piped stdin"):
-          output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
+          output = run_as_user(f"printf piped-input | {launcher} cat")
           assert output == "piped-input"
 
       with subtest("concurrent resource profiles and live statistics"):
-          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-sessions.py} ${pkgs.lib.getExe launcher}")})
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-sessions.py} {launcher}")
 
       with subtest("project homes, login sharing and migration"):
-          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-homes.py} ${pkgs.lib.getExe launcher} ${pkgs.lib.getExe launcher} botille")})
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-homes.py} {launcher} {launcher} botille")
 
       with subtest("read-only and isolated workspaces"):
-          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-workspaces.py} ${pkgs.lib.getExe launcher}")})
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-workspaces.py} {launcher}")
 
       with subtest("network policies, host services and IPv6"):
           # The build sandbox has no upstream DNS or internet connection.
-          machine.succeed(${builtins.toJSON (runAs "${pkgs.python3}/bin/python3 ${./test-network.py} ${pkgs.lib.getExe launcher} ''")})
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-network.py} {launcher} \"\"")
 
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'
@@ -267,7 +286,7 @@ in
         """]))
 
       with subtest("devshell at the project path"):
-          machine.succeed(${builtins.toJSON (runAs "echo 'export BOTILLE_TEST_DEVSHELL=loaded' > .envrc")})
+          run_as_user("echo 'export BOTILLE_TEST_DEVSHELL=loaded' > .envrc")
           launch("--devshell bash -c 'test $BOTILLE_TEST_DEVSHELL = loaded'")
 
       with subtest("Claude onboarding follows the project path"):
