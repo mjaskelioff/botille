@@ -1,0 +1,140 @@
+name: Publish images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-images]')
+    runs-on: ubuntu-latest
+    outputs:
+      variants: ${{ steps.list.outputs.variants }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "variants=$(jq -c . nix/variants.json)" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        system: [x86_64-linux, aarch64-linux]
+        variant: ${{ fromJSON(needs.prepare.outputs.variants) }}
+    runs-on: ${{ matrix.system == 'x86_64-linux' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - name: Install registry tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y podman skopeo
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build, test, publish and restart by digest
+        env:
+          SYSTEM: ${{ matrix.system }}
+          VARIANT: ${{ matrix.variant }}
+        run: python3 scripts/publish-images.py publish "$SYSTEM" "$VARIANT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.system }}-${{ matrix.variant }}
+          path: results/*.json
+          if-no-files-found: error
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: results
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish indexes and verify both architectures
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y skopeo
+          python3 scripts/publish-images.py assemble
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-release
+          path: |
+            images.json
+            measurements.json
+          if-no-files-found: error
+
+  verify:
+    needs: release
+    # Use the same rootless Ubuntu runtime as the image jobs.  The Nix
+    # Podman binary can fail at user namespace setup on hosted runners.
+    env:
+      BOTILLE_USE_HOST_PODMAN: '1'
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-release
+          path: release
+      - name: Check rootless Podman on the runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y podman
+          podman --version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+      - name: Test the candidate pins and restart from the local cache
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp release/images.json nix/images.json
+          git add --intent-to-add nix/images.json
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset GH_TOKEN
+          opts=(--network offline --read-only --profile unlimited --)
+          nix run .#registry-codex -- "${opts[@]}" --version
+          nix run .#registry-full -- "${opts[@]}" codex --version
+          docker logout ghcr.io
+          system="$(uname -m)-linux"
+          for variant in codex full; do
+            ref=$(jq -er --arg v "$variant" --arg s "$system" '.images[$v][$s]' nix/images.json)
+            podman image exists "$ref"
+          done
+          nix run --offline .#registry-codex -- "${opts[@]}" --version

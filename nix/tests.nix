@@ -29,15 +29,17 @@ let
     }
   ];
 
-  runAs =
-    cmd: "su -l ${testUser} -c ${pkgs.lib.escapeShellArg "cd /home/${testUser}/project && ${cmd}"}";
-
   mockPodman = pkgs.writeShellScriptBin "podman" ''
     exec ${pkgs.python3}/bin/python3 ${./test-launcher.py} --podman "$@"
   '';
   testLauncher =
-    isDarwin:
-    import ./launcher.nix {
+    {
+      isDarwin,
+      digest ? null,
+      reference ? false,
+      managed ? false,
+    }:
+    import (if reference then ./launcher-shell.nix else ./launcher.nix) {
       pkgs = pkgs // {
         stdenv = pkgs.stdenv // {
           hostPlatform = pkgs.stdenv.hostPlatform // {
@@ -46,25 +48,99 @@ let
         };
         podman = mockPodman;
       };
-      container = pkgs.writeText "mock-botille-image" "archive";
+      container =
+        if digest == null then
+          pkgs.writeText "mock-botille-image" "archive"
+        else
+          throw "registry app requested an archive";
+      variant = if digest == null then "full" else "codex";
+      registryImage = if digest == null then null else "example.org/botille@sha256:${digest}";
       image = "botille:mock-image";
-      hooksDir = if isDarwin then null else "/mock/hooks";
-      podmanFlags = [ "-v" "test-store:/var/nix-store" ];
+      linuxTools = [ ];
+      networkConfig = {
+        # Recording tests have no network namespace.  Exercise the
+        # filtered policies with the real backend in the VM below.
+        networkPolicy = "unrestricted";
+        network = "pasta:-4,--map-gw";
+        dns = [ "1.1.1.1" ];
+        hostPorts = [ ];
+        ports = [ ];
+        allowedEndpoints = [ ];
+        compatible = true;
+      };
+      allowProtected = managed;
+      podmanFlags = (import ./render-podman-flags.nix { inherit (pkgs) lib; }) {
+        logDriver = "none";
+        volumes = pkgs.lib.optional (!managed) "test-store:/var/nix-store";
+        environment.EXAMPLE = "spaces 'quotes' \"double\" $HOME $(false)\nline";
+        capabilities = {
+          SYS_ADMIN = true;
+          NET_ADMIN = false;
+          NET_RAW = false;
+        };
+        securityOpt = [
+          "no-new-privileges"
+          "label=disable"
+        ];
+        userns = "keep-id:uid=1000,gid=1000";
+        annotations.test = "literal *";
+        extraOptions = [ "--passwd=false" ];
+      };
     };
+
+  archiveLauncher =
+    isDarwin:
+    pkgs.lib.getExe (testLauncher {
+      inherit isDarwin;
+    });
+  registryLauncher =
+    digit:
+    pkgs.lib.getExe (testLauncher {
+      inherit (pkgs.stdenv.hostPlatform) isDarwin;
+      digest = pkgs.lib.concatStrings (builtins.genList (_: digit) 64);
+    });
+
+  compareLaunchers =
+    isDarwin:
+    let
+      pair =
+        managed:
+        pkgs.lib.concatMapStringsSep " "
+          (
+            reference:
+            pkgs.lib.getExe (testLauncher {
+              inherit isDarwin managed reference;
+            })
+          )
+          [
+            true
+            false
+          ];
+    in
+    ''
+      ${pkgs.python3}/bin/python3 ${./test-launcher.py} --compare ${mockPodman}/bin \
+        ${pair false} ${pair true}
+    '';
 
   subtestScript = builtins.concatStringsSep "\n" (
     map (t: ''
       with subtest("${t.name}"):
-          output = machine.succeed(${builtins.toJSON (runAs "${pkgs.lib.getExe launcher} ${t.bin} --version")})
+          output = launch("${t.bin} --version")
           print(f"${t.name}: {output.strip()}")
     '') tools
   );
 in
 {
   launcher-args = pkgs.runCommand "botille-launcher-tests" { } ''
+    ${pkgs.python3}/bin/python3 ${./test-network.py} --unit ${./network.py}
+    ${pkgs.python3}/bin/python3 ${./test-homes.py} --helper ${./home-state.py}
     ${pkgs.python3}/bin/python3 ${./test-launcher.py} --storage ${./storage.py}
-    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher false)} ${mockPodman}/bin linux
-    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${pkgs.lib.getExe (testLauncher true)} ${mockPodman}/bin darwin
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${archiveLauncher false} ${mockPodman}/bin linux
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} ${archiveLauncher true} ${mockPodman}/bin darwin
+    ${pkgs.python3}/bin/python3 ${./test-launcher.py} --registry ${mockPodman}/bin \
+      ${registryLauncher "1"} ${registryLauncher "2"}
+    ${compareLaunchers false}
+    ${compareLaunchers true}
     touch $out
   '';
 
@@ -86,13 +162,19 @@ in
   ai-tools = pkgs.testers.runNixOSTest {
     name = "botille-ai-tools";
     nodes.machine = {
+      environment.systemPackages = [ pkgs.git ];
+      boot.kernelModules = [
+        "nf_tables"
+        "nft_reject_inet"
+      ];
       virtualisation = {
         podman.enable = true;
-        diskSize = 32768;
+        diskSize = 65536;
         memorySize = 2048;
       };
       users.users.${testUser} = {
         isNormalUser = true;
+        linger = true;
         extraGroups = [ "podman" ];
         subUidRanges = [
           {
@@ -109,19 +191,40 @@ in
       };
     };
     testScript = ''
+      import json
+      import shlex
+
       machine.wait_for_unit("default.target")
+      uid = machine.succeed("id -u ${testUser}").strip()
+      runtime = f"/run/user/{uid}"
+      machine.wait_for_unit(f"user@{uid}.service")
+      machine.wait_for_file(f"{runtime}/bus")
       machine.succeed("mkdir -p /home/${testUser}/project /home/${testUser}/other/project")
       machine.succeed("chown -R ${testUser}:users /home/${testUser}/project /home/${testUser}/other")
 
-      ${subtestScript}
-
-      import shlex
       launcher = "${pkgs.lib.getExe launcher}"
 
+      # A plain su from the test driver stays in system.slice.  Run each
+      # command under the user's manager so Podman can create limited scopes.
+      def run_as_user(command: str, project: str = "/home/${testUser}/project") -> str:
+          service = shlex.join([
+              "env", f"XDG_RUNTIME_DIR={runtime}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+              "systemd-run", "--user", "--quiet", "--wait", "--pipe", "--collect",
+              "--expand-environment=no", "--working-directory=" + project,
+              "/run/current-system/sw/bin/bash", "-lc", command,
+          ])
+          return machine.succeed("su -l ${testUser} -c " + shlex.quote(service))
+
       def launch(command: str, project: str = "/home/${testUser}/project") -> str:
-          return machine.succeed("su -l ${testUser} -c " + shlex.quote(
-              "cd " + shlex.quote(project) + " && " + launcher + " " + command
-          ))
+          return run_as_user(launcher + " " + command, project)
+
+      with subtest("rootless Podman with delegated CPU and memory controllers"):
+          host = json.loads(run_as_user("podman info --format=json"))["host"]
+          assert host["security"]["rootless"], host["security"]
+          assert host["cgroupManager"] == "systemd", host["cgroupManager"]
+          assert {"cpu", "memory"}.issubset(host["cgroupControllers"]), host["cgroupControllers"]
+
+      ${subtestScript}
 
       with subtest("persistent project identity"):
           first = launch("pwd").strip()
@@ -133,12 +236,25 @@ in
           launch("bash -c 'test ! -e marker'", "/home/${testUser}/other/project")
           launch("bash -c 'test $(cat marker) = project-a'")
           launch("bash -c 'mkdir -p ~/.codex; echo persisted > ~/.codex/botille-test-state'")
-          launch("bash -c 'test $(cat ~/.codex/botille-test-state) = persisted'",
-                 "/home/${testUser}/other/project")
+          launch("bash -c 'test ! -e ~/.codex/botille-test-state'", "/home/${testUser}/other/project")
+          launch("bash -c 'test $(cat ~/.codex/botille-test-state) = persisted'")
 
       with subtest("piped stdin"):
-          output = machine.succeed(${builtins.toJSON (runAs "printf piped-input | ${pkgs.lib.getExe launcher} cat")})
+          output = run_as_user(f"printf piped-input | {launcher} cat")
           assert output == "piped-input"
+
+      with subtest("concurrent resource profiles and live statistics"):
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-sessions.py} {launcher}")
+
+      with subtest("project homes, login sharing and migration"):
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-homes.py} {launcher} {launcher} botille")
+
+      with subtest("read-only and isolated workspaces"):
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-workspaces.py} {launcher}")
+
+      with subtest("network policies, host services and IPv6"):
+          # The build sandbox has no upstream DNS or internet connection.
+          run_as_user(f"${pkgs.python3}/bin/python3 ${./test-network.py} {launcher} \"\"")
 
       with subtest("temporary files belong to one session"):
           dirs = '/tmp /var/tmp "$HOME/tmp" "$HOME/.codex/tmp" "$XDG_CACHE_HOME" "$PYTHONPYCACHEPREFIX" "$NPM_CONFIG_CACHE"'
@@ -170,7 +286,7 @@ in
         """]))
 
       with subtest("devshell at the project path"):
-          machine.succeed(${builtins.toJSON (runAs "echo 'export BOTILLE_TEST_DEVSHELL=loaded' > .envrc")})
+          run_as_user("echo 'export BOTILLE_TEST_DEVSHELL=loaded' > .envrc")
           launch("--devshell bash -c 'test $BOTILLE_TEST_DEVSHELL = loaded'")
 
       with subtest("Claude onboarding follows the project path"):

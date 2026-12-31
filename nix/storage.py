@@ -19,14 +19,30 @@ NIX_HASH = r"[0-9a-df-np-sv-z]{32}"
 
 
 def query(*args):
-    return subprocess.check_output(["podman", *args], text=True).strip()
+    return subprocess.check_output(["podman", *args], stdin=subprocess.DEVNULL, text=True).strip()
 
 
 def exists(image):
-    status = subprocess.run(["podman", "image", "exists", image]).returncode
+    status = subprocess.run(["podman", "image", "exists", image],
+                            stdin=subprocess.DEVNULL).returncode
     if status not in (0, 1):
         raise RuntimeError(f"cannot check image {image}")
     return status == 0
+
+
+def ensure_registry(image, architecture, present):
+    if not re.fullmatch(r"[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", image):
+        raise RuntimeError("expected a registry image pinned by SHA-256 digest")
+    if not present:
+        print(f"botille: pulling {image}", file=sys.stderr)
+        subprocess.run(["podman", "pull", "--platform", f"linux/{architecture}", image],
+                       stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
+    # Check the selected backend even on a warm start.  Never resolve a tag
+    # or consult the registry to decide whether a cached image is current.
+    platform, digests = query("image", "inspect", "--format",
+                              "{{.Os}}/{{.Architecture}} {{json .RepoDigests}}", image).split(" ", 1)
+    if platform != f"linux/{architecture}" or image not in (json.loads(digests) or []):
+        raise RuntimeError(f"expected {image} for linux/{architecture} on the selected backend")
 
 
 def inspect(image):
@@ -113,7 +129,7 @@ def stage_on_mac(archive, free):
         # write access, before spending time expanding a multi-GB archive.
         ssh = ["podman", "machine", "ssh", machine]
         probe = Path(folder, "shared")
-        check = subprocess.run([*ssh, f"touch {probe}"])
+        check = subprocess.run([*ssh, f"touch {probe}"], stdin=subprocess.DEVNULL)
         if check.returncode or not probe.is_file():
             return False
         print("botille: staging the image on the Mac", file=sys.stderr)
@@ -121,7 +137,7 @@ def stage_on_mac(archive, free):
         with tar.open("wb") as output:
             expand(archive, free, output)
         subprocess.run([*ssh, f"cd {folder} && TMPDIR={folder} podman load --input {tar}"],
-                       check=True, stdout=sys.stderr)
+                       check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
         return True
 
 
@@ -213,7 +229,7 @@ def prune(current, history):
                 continue
             if len(keep) >= 2 and not query("ps", "-aq", "--filter", f"ancestor={old['id']}"):
                 subprocess.run(["podman", "image", "rm", "--no-prune", tag],
-                               stdout=sys.stderr, check=True)
+                               stdin=subprocess.DEVNULL, stdout=sys.stderr, check=True)
                 continue
         except (RuntimeError, subprocess.CalledProcessError) as error:
             print(f"botille: keeping {tag} after a failed cleanup check: {error}", file=sys.stderr)
@@ -221,7 +237,7 @@ def prune(current, history):
     return keep
 
 
-def prepare(image, archive, script, scratch, explicit, platform, flags):
+def prepare(image, archive, script, scratch, explicit, platform, architecture, variant, flags):
     value = os.environ.get("BOTILLE_MIN_FREE_GIB", "30")
     if not value.isdecimal():
         raise ValueError("BOTILLE_MIN_FREE_GIB must be a nonnegative integer")
@@ -243,7 +259,12 @@ def prepare(image, archive, script, scratch, explicit, platform, flags):
             connection = query("system", "connection", "list", "--format",
                                "{{if .Default}}{{.Name}}{{end}}")
         repository = image.rsplit(":", 1)[0]
-        backend = json.dumps([graph, connection, volume, repository])
+        # Preserve the original full archive history.  Switching agents
+        # must never retire another agent's rollback image.
+        key_parts = [graph, connection, volume, repository]
+        if variant != "full":
+            key_parts.append(variant)
+        backend = json.dumps(key_parts)
         key = hashlib.sha256(backend.encode()).hexdigest()
         path = state / f"{key}.json"
         record = {}
@@ -252,7 +273,7 @@ def prepare(image, archive, script, scratch, explicit, platform, flags):
             history = [item for item in record["images"]
                        if item["tag"].startswith(repository + ":") and item["id"]]
         except FileNotFoundError:
-            history = legacy_history(image, volume)
+            history = legacy_history(image, volume) if variant == "full" else []
         except (ValueError, KeyError, TypeError, AttributeError):
             print("botille: ignoring invalid image history", file=sys.stderr)
             record, history = {}, []
@@ -278,7 +299,9 @@ def prepare(image, archive, script, scratch, explicit, platform, flags):
                     return
                 free, _ = storage()
                 low = free < threshold * GIB
-        if not present:
+        if archive is None:
+            ensure_registry(image, architecture, present)
+        elif not present:
             load(image, archive, platform, free, low)
         else:
             print("botille: image up to date", file=sys.stderr)
@@ -294,7 +317,11 @@ def prepare(image, archive, script, scratch, explicit, platform, flags):
                 # history intact and let the interactive startup report why.
                 return current["entrypoint"]
             pending = not result
-        if changed or len(history) > 2:
+        if archive is None:
+            # A digest can have other tags or be shared with another app.
+            # Keep a rollback record without deleting any registry images.
+            history = [current] + [old for old in history if old["tag"] != image][:1]
+        elif changed or len(history) > 2:
             history = prune(current, history)
         updated = {"images": history, "pending": pending}
         if updated != record:
@@ -305,10 +332,10 @@ def prepare(image, archive, script, scratch, explicit, platform, flags):
 
 
 if __name__ == "__main__":
-    image, archive, script, scratch, explicit, platform, *flags = sys.argv[1:]
+    image, archive, script, scratch, explicit, platform, architecture, variant, *flags = sys.argv[1:]
     try:
-        entrypoint = prepare(image, Path(archive), Path(script), Path(scratch),
-                             explicit == "true", platform, flags)
+        entrypoint = prepare(image, Path(archive) if archive else None, Path(script), Path(scratch),
+                             explicit == "true", platform, architecture, variant, flags)
         if entrypoint:
             print(entrypoint)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

@@ -1,5 +1,6 @@
 {
   pkgs,
+  variant,
   llmAgentsPkgs,
   homeManagerPkg,
   serenaPkg,
@@ -24,83 +25,97 @@ let
       })
     else
       pkgs.bubblewrap;
-in
-[
-  pkgs.bash
-  bubblewrap
-  pkgs.coreutils
-  pkgs.git
-  pkgs.gnugrep
-  pkgs.gnused
-  pkgs.gawk
-  pkgs.findutils
-  pkgs.which
-  pkgs.less
-  pkgs.neovim
-  pkgs.iproute2
-  pkgs.iputils
-  pkgs.curl
-  pkgs.wget
-  pkgs.direnv
-  pkgs.nix-direnv
-  pkgs.cachix
-  pkgs.nix
-  pkgs.cacert
-  # AI agents
-  llmAgentsPkgs.claude-code
-  claude-yolo
-  llmAgentsPkgs.codex
-  llmAgentsPkgs.gemini-cli
-  llmAgentsPkgs.copilot-cli
-  llmAgentsPkgs.opencode
-  llmAgentsPkgs.pi
 
-  pkgs.python3
-  pkgs.uv
-  serenaPkg
-  # Search & navigation
-  pkgs.ripgrep
-  pkgs.fd
-  pkgs.tree
-  pkgs.file
-  # JSON & diffs
-  pkgs.jq
-  pkgs.diffutils
-  pkgs.delta
-  # Archives & hex
-  pkgs.unixtools.xxd
-  pkgs.unzip
-  pkgs.gnutar
-  # Git & GitHub
-  pkgs.gh
-  pkgs.openssh
-  pkgs.gnupg
-  # General
-  pkgs.elan
-  pkgs.nodejs
-  pkgs.rsync
-  pkgs.tmux
-  pkgs.man
-  pkgs.ncurses
-  # Network analysis
-  pkgs.nmap
-  pkgs.tcpdump
-  # pkgs.wireshark-cli # broken: upstream source hash mismatch in nixpkgs
-  pkgs.netcat-gnu
-  pkgs.traceroute
-  pkgs.dnsutils
-  pkgs.whois
-  pkgs.mtr
-  # Process & debug tools
-  pkgs.procps
-  pkgs.psmisc
-  pkgs.lsof
-  pkgs.htop
-  pkgs.strace
-  # Needed for mount --bind in the entrypoint
-  pkgs.util-linux
-  pkgs.starship
-  pkgs.getent
-  # Home environment
-  homeManagerPkg
-]
+  # Preserve the full image's package order, including PATH precedence.
+  common = [
+    pkgs.bash
+    bubblewrap
+    pkgs.coreutils
+    pkgs.git
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.gawk
+    pkgs.findutils
+    pkgs.which
+    pkgs.less
+    pkgs.neovim
+    pkgs.iproute2
+    pkgs.iputils
+    pkgs.curl
+    pkgs.wget
+    pkgs.direnv
+    pkgs.nix-direnv
+    pkgs.cachix
+    pkgs.nix
+    pkgs.cacert
+  ];
+  agents = {
+    claude = [
+      llmAgentsPkgs.claude-code
+      claude-yolo
+    ];
+    codex = [ llmAgentsPkgs.codex ];
+    gemini = [ llmAgentsPkgs.gemini-cli ];
+    copilot = [ llmAgentsPkgs.copilot-cli ];
+    opencode = [ llmAgentsPkgs.opencode ];
+    pi = [ llmAgentsPkgs.pi ];
+  };
+  selected =
+    if variant == "full" then
+      agents.claude ++ agents.codex ++ agents.gemini ++ agents.copilot ++ agents.opencode ++ agents.pi
+    else
+      agents.${variant};
+  tools = [
+    pkgs.python3
+    pkgs.uv
+  ]
+  ++ pkgs.lib.optional (variant == "full" || variant == "claude") serenaPkg
+  ++ [
+    # Search & navigation
+    pkgs.ripgrep
+    pkgs.fd
+    pkgs.tree
+    pkgs.file
+    # JSON & diffs
+    pkgs.jq
+    pkgs.diffutils
+    pkgs.delta
+    # Archives & hex
+    pkgs.unixtools.xxd
+    pkgs.unzip
+    pkgs.gnutar
+    # Git & GitHub
+    pkgs.gh
+    pkgs.openssh
+    pkgs.gnupg
+    # General
+    pkgs.elan
+    pkgs.nodejs
+    pkgs.rsync
+    pkgs.tmux
+    pkgs.man
+    pkgs.ncurses
+    # Network analysis
+    pkgs.nmap
+    pkgs.tcpdump
+    # pkgs.wireshark-cli # broken: upstream source hash mismatch in nixpkgs
+    pkgs.netcat-gnu
+    pkgs.traceroute
+    pkgs.dnsutils
+    pkgs.whois
+    pkgs.mtr
+    # Process & debug tools
+    pkgs.procps
+    pkgs.psmisc
+    pkgs.lsof
+    pkgs.htop
+    pkgs.strace
+    # Needed for mount --bind in the entrypoint
+    pkgs.util-linux
+    pkgs.starship
+    pkgs.getent
+    # Home environment
+    homeManagerPkg
+  ];
+in
+common ++ selected ++ tools

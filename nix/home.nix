@@ -395,7 +395,9 @@ in
           updateRefs = true;
         };
         http.postBuffer = 1048576000;
-        credential.helper = "store";
+        # Keep HTTPS credentials in a session-local daemon, never in a
+        # plaintext file in the persistent project home.
+        credential.helper = "cache";
         merge = {
           conflictStyle = "zdiff3";
           tool = "nvim";

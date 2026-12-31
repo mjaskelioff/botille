@@ -10,16 +10,69 @@ let
 in
 {
   options = {
+    volumePrefix = mkOption {
+      type = types.strMatching "[a-zA-Z0-9][a-zA-Z0-9_.-]*";
+      default = "botille";
+      description = "Namespace for project homes, stores and named logins.";
+    };
+
+    resourceProfile = mkOption {
+      type = types.enum [
+        "review"
+        "standard"
+        "heavy"
+        "unlimited"
+      ];
+      # Preserve wrappers that already budget resources with Podman flags.
+      default =
+        if lib.any (
+          flag: builtins.match "(--(memory|cpus|cpu-quota|cpu-period)([= ].*)?|-m.*)" flag != null
+        ) config.extraOptions then
+          "unlimited"
+        else
+          "standard";
+      description = ''
+        Session memory and CPU budget.  Set to unlimited to delegate resource
+        limits to the backend or to extraOptions.  The standard profile is
+        the default unless extraOptions already sets memory or CPU limits.
+        The launcher accepts a per-session override with --profile.
+      '';
+    };
+
     devshell = mkOption {
       type = types.bool;
       default = false;
       description = "Enable direnv integration inside the container (sets BOTILLE_DEVSHELL=1).";
     };
 
+    networkPolicy = mkOption {
+      type = types.enum [
+        "offline"
+        "internet"
+        "restricted"
+        "unrestricted"
+      ];
+      default =
+        if config.network == "none" then
+          "offline"
+        else if config.allowLan then
+          "unrestricted"
+        else
+          "internet";
+      description = "Session network policy.  The launcher can override it with --network.";
+    };
+
+    allowedEndpoints = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Public IPv4:TCP-port destinations for restricted sessions.";
+      example = [ "1.1.1.1:443" ];
+    };
+
     allowLan = mkOption {
       type = types.bool;
       default = false;
-      description = "Disable the network firewall, allowing the container to reach LAN addresses.";
+      description = "Legacy shorthand for networkPolicy = \"unrestricted\".";
     };
 
     hostPorts = mkOption {
@@ -35,7 +88,7 @@ in
     volumes = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      description = "Volume mounts passed to podman run as -v flags.";
+      description = "Podman -v flags.  Mounts at ${home} or /var/nix-store override project storage.";
       example = [ "/host/path:/container/path:Z" ];
     };
 
@@ -61,7 +114,7 @@ in
     network = mkOption {
       type = types.str;
       default = "";
-      description = "Network mode for the container.";
+      description = "Podman transport.  Use networkPolicy to select the access policy.";
     };
 
     capabilities = mkOption {
@@ -114,10 +167,8 @@ in
   # merge (append) rather than replace. Scalar types use mkDefault so
   # extraContainerModules can override with a plain assignment.
   config = {
-    volumes = [
-      "botille-home:${home}"
-      "botille-nix:/var/nix-store"
-    ];
+    # The launcher supplies the home and store after resolving the physical
+    # project path.  An explicit mount at either destination takes precedence.
 
     dns = [
       "1.1.1.1"

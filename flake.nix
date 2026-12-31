@@ -40,20 +40,51 @@
     inputs:
     let
       cacheData = import ./nix/caches.nix;
+      variants = builtins.fromJSON (builtins.readFile ./nix/variants.json);
+      pinned =
+        ref:
+        builtins.isString ref
+        && builtins.match "[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}" ref != null;
+      # The first publication supplies the pins for the launchers in a
+      # separate, reviewable change.  Archive builds are independent of it.
+      registry =
+        if builtins.pathExists ./nix/images.json then
+          let
+            release = builtins.fromJSON (builtins.readFile ./nix/images.json);
+          in
+          assert builtins.match "[0-9a-f]{40}" release.source != null;
+          assert builtins.attrNames release.images == builtins.sort builtins.lessThan variants;
+          assert builtins.all (
+            refs:
+            builtins.attrNames refs == [
+              "aarch64-linux"
+              "index"
+              "x86_64-linux"
+            ]
+            && builtins.all pinned (builtins.attrValues refs)
+          ) (builtins.attrValues release.images);
+          release.images
+        else
+          { };
+      linuxSystem = system: { "aarch64-darwin" = "aarch64-linux"; }.${system} or system;
 
       # Core builder - wraps all per-system derivations so that both
       # apps.default and lib.mkApp share the same logic.
       mkBotille =
         {
           system,
+          variant ? "full",
+          registryImage ? null,
           extraHomeManagerModules ? [ ],
           extraContainerModules ? [ ],
         }:
+        assert builtins.elem variant variants;
+        assert registryImage == null || (extraHomeManagerModules == [ ] && pinned registryImage);
         let
           # The container image and everything inside it are Linux
           # derivations.  On Darwin they are built for the matching Linux
           # architecture and run inside the podman machine VM.
-          containerSystem = { "aarch64-darwin" = "aarch64-linux"; }.${system} or system;
+          containerSystem = linuxSystem system;
 
           pkgs = import inputs.nixpkgs {
             system = containerSystem;
@@ -70,8 +101,6 @@
                 config.allowUnfree = true;
               };
 
-          isDarwin = hostPkgs.stdenv.hostPlatform.isDarwin;
-
           home = "/home/user";
 
           containerConfig =
@@ -86,7 +115,7 @@
           podmanFlags = renderPodmanFlags containerConfig;
 
           containerPackages = import ./nix/packages.nix {
-            inherit pkgs;
+            inherit pkgs variant;
             llmAgentsPkgs = inputs.llm-agents.packages.${containerSystem};
             homeManagerPkg = inputs.home-manager.packages.${containerSystem}.home-manager;
             serenaPkg = inputs.serena.packages.${containerSystem}.default;
@@ -158,14 +187,44 @@
               ;
           };
 
-          # The firewall hook scripts run on the container host.  On Darwin
-          # that host is the podman machine VM, which cannot see the Mac's
-          # Nix store, so the hooks are skipped there (see launcher.nix).
           launcher = import ./nix/launcher.nix {
             pkgs = hostPkgs;
-            inherit container podmanFlags;
-            hooksDir = if isDarwin then null else (import ./nix/firewall.nix { inherit pkgs; }).hooksDir;
-            inherit (containerConfig) hostPorts allowLan;
+            inherit
+              container
+              podmanFlags
+              variant
+              registryImage
+              ;
+            networkConfig = {
+              inherit (containerConfig)
+                networkPolicy
+                network
+                dns
+                hostPorts
+                allowedEndpoints
+                ports
+                ;
+              # Raw Podman options can replace the network or add privileges.
+              compatible =
+                containerConfig.capabilities.NET_ADMIN == false
+                && containerConfig.capabilities.NET_RAW == false
+                && !(containerConfig.environment ? BOTILLE_NETWORK)
+                && !(containerConfig.environment ? BOTILLE_NETNS)
+                && builtins.all (
+                  flag:
+                  flag == "--passwd=false"
+                  || builtins.match "--(memory|cpus|cpu-quota|cpu-period)=[0-9.]+[a-zA-Z]*" flag != null
+                ) containerConfig.extraOptions;
+            };
+            # Raw options can add mounts or bypass the entrypoint.
+            allowProtected =
+              containerConfig.volumes == [ ]
+              && builtins.all (flag: flag == "--passwd=false") containerConfig.extraOptions
+              && (containerConfig.environment.BOTILLE_DEVSHELL or "0") != "1"
+              && builtins.all (cap: cap == "SYS_ADMIN" || containerConfig.capabilities.${cap} != true) (
+                builtins.attrNames containerConfig.capabilities
+              );
+            inherit (containerConfig) resourceProfile volumePrefix;
           };
 
         in
@@ -196,18 +255,34 @@
         let
           built = mkBotille { inherit system; };
           inherit (built) hostPkgs container launcher;
+          inherit (hostPkgs) lib;
+          images = lib.genAttrs variants (variant: mkBotille { inherit system variant; });
           tests = import ./nix/tests.nix {
             pkgs = hostPkgs;
             inherit launcher;
           };
         in
         {
-          packages = {
-            inherit container;
-            default = container;
-          };
+          packages =
+            lib.mapAttrs' (name: value: lib.nameValuePair "container-${name}" value.container) images
+            // {
+              inherit container;
+              default = container;
+            };
 
-          apps.default = built.app;
+          apps =
+            lib.mapAttrs (_: value: value.app) images
+            // lib.mapAttrs' (
+              variant: refs:
+              lib.nameValuePair "registry-${variant}"
+                (mkBotille {
+                  inherit system variant;
+                  registryImage = refs.${linuxSystem system};
+                }).app
+            ) registry
+            // {
+              default = built.app;
+            };
 
           checks = {
             inherit (tests) launcher-args;
@@ -239,7 +314,7 @@
       # flakes.  Keep mkApp as the compatible app-only interface.
       # See README.md for a wrapper that also supports the macOS builder.
       flake.lib = {
-        inherit mkBotille;
+        inherit mkBotille variants;
         mkApp = args: (mkBotille args).app;
       };
     };

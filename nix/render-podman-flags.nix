@@ -1,8 +1,8 @@
+# Return one literal argument per element, including values with whitespace.
 { lib }:
 let
   inherit (lib)
     concatLists
-    escapeShellArg
     filterAttrs
     mapAttrsToList
     optional
@@ -13,47 +13,33 @@ in
 cfg:
 concatLists [
   [
-    "--log-driver=${escapeShellArg cfg.logDriver}"
-    "--network"
-    (escapeShellArg cfg.network)
+    "--log-driver=${cfg.logDriver}"
   ]
   (concatLists (
     map (v: [
       "-v"
-      (escapeShellArg v)
+      v
     ]) cfg.volumes
-  ))
-  (concatLists (
-    map (p: [
-      "-p"
-      (escapeShellArg p)
-    ]) cfg.ports
   ))
   (concatLists (
     mapAttrsToList (k: v: [
       "-e"
-      (escapeShellArg "${k}=${v}")
+      "${k}=${v}"
     ]) cfg.environment
   ))
-  (concatLists (
-    map (d: [
-      "--dns"
-      (escapeShellArg d)
-    ]) cfg.dns
-  ))
-  (map (k: "--cap-add=${escapeShellArg k}") (builtins.attrNames (capAdds cfg.capabilities)))
-  (map (k: "--cap-drop=${escapeShellArg k}") (builtins.attrNames (capDrops cfg.capabilities)))
+  (map (k: "--cap-add=${k}") (builtins.attrNames (capAdds cfg.capabilities)))
+  (map (k: "--cap-drop=${k}") (builtins.attrNames (capDrops cfg.capabilities)))
   (concatLists (
     map (s: [
       "--security-opt"
-      (escapeShellArg s)
+      s
     ]) cfg.securityOpt
   ))
-  (optional (cfg.userns != null) "--userns=${escapeShellArg cfg.userns}")
+  (optional (cfg.userns != null) "--userns=${cfg.userns}")
   (concatLists (
     mapAttrsToList (k: v: [
       "--annotation"
-      (escapeShellArg "${k}=${v}")
+      "${k}=${v}"
     ]) cfg.annotations
   ))
   cfg.extraOptions

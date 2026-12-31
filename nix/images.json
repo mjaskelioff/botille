@@ -1,0 +1,40 @@
+{
+  "source": "b1feda2de045227c358a9a2b5cd4e267226a54e5",
+  "images": {
+    "full": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:970573a4694fce16d0c4ba6234ae49fbef20d34c8d66781ec78e28f46ef0db38",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:03ce363d1ae27354d0ea3e889872535b3eb054e609ab2a7297159b0e6d30d9ad",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:03378f136021d5026604719ee1104ef9c458fc11da98cd31c7bfe6ea96fb361e"
+    },
+    "claude": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:178fd809b5e41c98c6c43c789d9a2d0594235d66df864bdbaf7473494d67d56a",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:c287956da5510aa6968dfbaccd782add0777f7a6661f483ade3a65de1732ebbf",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:4de7d967bd47af410faeac964b73fb300f4d76b94568d015d13af7bb874ce30a"
+    },
+    "codex": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:c20ca9a7c4d078993ff56f0d3dd36e167d30bb8d2d9101967c7308f25cdae46f",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:1b88ed42594134ed64bd81ad954612b7a55266089a69db0aa792aa322e2bc3f7",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:1b36ea79d26c5d815df6488285fd596df278ef996b53527adee6daa62219f318"
+    },
+    "gemini": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:dacc8833ce6c8a4c324c0585ad2737a298a61c78c2d07af7f7db2d974e2c8852",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:e7bba93bf1bc571947efcf06081f13434c52df6c18cb08af4540dcc3046aa617",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:4e023d92c2cc7094acd8470262e537a6013223a778272871a706c15b0fe87697"
+    },
+    "copilot": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:59b94a24bb5c392950e232c4ffe57f8e4bafd6f75110781a9ad65bd6a6845741",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:b7a51f2fc45522b85f54a4dc7f9571a9ba3c18d564a43d0a6a970335b7835b98",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:34354191e9f0113cad13337f0fa2222e68a755eee9450c24d0a3f19baabdd60a"
+    },
+    "opencode": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:4370bf7d3211bb7644eab399ebf43402241ec76cbddd3025b08a2bd783719137",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:bdda59333b9e480d0947712c7a4111235da42eead8cd70da954aa6b13e831ba5",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:c80aa1044dcbdc5ad135485baba48e29bc5faefa35256c40bcc1914af91acbbc"
+    },
+    "pi": {
+      "index": "ghcr.io/mjaskelioff/botille@sha256:d2f55e8debd63620cc9f54d5d5552bf74d5af144e8f789184d066ff117b96376",
+      "aarch64-linux": "ghcr.io/mjaskelioff/botille@sha256:0d34086f89bfe37711cbeace1fdb50d1bf2ee6ae47384661c0141bb566987672",
+      "x86_64-linux": "ghcr.io/mjaskelioff/botille@sha256:0f17a9d0085e3d3263179482b3085878ebc051d0339e2cbc806c18f140b85a5f"
+    }
+  }
+}
